@@ -35,6 +35,8 @@ pub(crate) struct Today {
     date: String,
     timezone: String,
     time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instant: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -61,10 +63,18 @@ impl Schedule {
             .unwrap_or_else(|| {
                 self.weekdays[date.weekday().num_days_from_monday() as usize].clone()
             });
+        use chrono::TimeZone;
+        let instant = time.as_deref().and_then(|value| {
+            let time = chrono::NaiveTime::parse_from_str(value, "%H:%M").ok()?;
+            tz.from_local_datetime(&date.and_time(time))
+                .single()
+                .map(|datetime| datetime.with_timezone(&chrono::Utc).to_rfc3339())
+        });
         Some(Today {
             date: date_string,
             timezone: self.timezone.clone(),
             time,
+            instant,
         })
     }
 
@@ -83,21 +93,6 @@ impl Schedule {
                         .iter()
                         .any(|other| other.date == entry.date)
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn local_date_and_override_replace_weekly_time() {
-        let schedule: Schedule = serde_json::from_value(json!({"timezone":"Europe/Berlin", "weekdays":["21:00","22:00",null,null,null,null,null], "overrides":[{"date":"2026-01-06","time":null},{"date":"2026-01-07","time":"23:30"}]})).unwrap();
-        let instant = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc();
-        let resolve = |s| serde_json::to_value(schedule.today(instant(s)).unwrap()).unwrap();
-        assert_eq!(resolve("2026-01-05T20:00:00Z")["time"], "21:00");
-        assert_eq!(resolve("2026-01-05T23:30:00Z")["date"], "2026-01-06");
-        assert!(resolve("2026-01-05T23:30:00Z")["time"].is_null());
-        assert_eq!(resolve("2026-01-07T10:00:00Z")["time"], "23:30");
     }
 }
 
@@ -204,11 +199,42 @@ pub(crate) async fn save(
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     match response.status() {
-        StatusCode::OK => Ok(StatusCode::NO_CONTENT),
+        status if status.is_success() => Ok(StatusCode::NO_CONTENT),
         StatusCode::BAD_REQUEST
         | StatusCode::UNAUTHORIZED
         | StatusCode::FORBIDDEN
         | StatusCode::NOT_FOUND => Err(StatusCode::UNAUTHORIZED),
         _ => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_date_and_override_replace_weekly_time() {
+        let schedule: Schedule = serde_json::from_value(json!({"timezone":"Europe/Berlin", "weekdays":["21:00","22:00",null,null,null,null,null], "overrides":[{"date":"2026-01-06","time":null},{"date":"2026-01-07","time":"23:30"}]})).unwrap();
+        let instant = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc();
+        let resolve = |s| serde_json::to_value(schedule.today(instant(s)).unwrap()).unwrap();
+        assert_eq!(resolve("2026-01-05T20:00:00Z")["time"], "21:00");
+        assert_eq!(resolve("2026-01-05T23:30:00Z")["date"], "2026-01-06");
+        assert!(resolve("2026-01-05T23:30:00Z")["time"].is_null());
+        assert_eq!(resolve("2026-01-07T10:00:00Z")["time"], "23:30");
+        assert_eq!(
+            resolve("2026-01-07T10:00:00Z")["instant"],
+            "2026-01-07T22:30:00+00:00"
+        );
+    }
+
+    #[test]
+    fn daylight_saving_gaps_and_folds_are_not_converted() {
+        let schedule: Schedule = serde_json::from_value(json!({"timezone":"Europe/Berlin", "weekdays":[null,null,null,null,null,null,"02:30"], "overrides":[]})).unwrap();
+        for date in ["2026-03-29T12:00:00Z", "2026-10-25T12:00:00Z"] {
+            let now = chrono::DateTime::parse_from_rfc3339(date).unwrap().to_utc();
+            let today = schedule.today(now).unwrap();
+            assert_eq!(today.time.as_deref(), Some("02:30"));
+            assert!(today.instant.is_none());
+        }
     }
 }

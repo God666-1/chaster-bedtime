@@ -28,6 +28,17 @@ async function showSession() {
       status.textContent = `Chaster session verified · ${role}`;
       if (today) {
         status.textContent += ` · ${today.date} (${today.timezone}): ${today.time ? `bedtime ${today.time}` : 'bedtime disabled'}`;
+        if (role === 'keyholder' && today.time && today.instant) {
+          const viewerZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+          if (viewerZone && viewerZone !== today.timezone) {
+            const local = new Intl.DateTimeFormat(undefined, {
+              timeZone: viewerZone, dateStyle: 'medium', timeStyle: 'short',
+            }).format(new Date(today.instant));
+            status.textContent += ` · ${local} in your device time zone (${viewerZone})`;
+          }
+        } else if (role === 'keyholder' && today.time && !today.instant) {
+          status.textContent += ' · Cannot convert this time: it is ambiguous or does not exist in the schedule time zone.';
+        }
       }
     } else {
       throw new Error();
