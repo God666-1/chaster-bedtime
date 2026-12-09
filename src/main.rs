@@ -252,4 +252,6 @@ mod crypto;
 mod lights;
 
 #[cfg(test)]
+mod punishments;
+#[cfg(test)]
 mod tests;
