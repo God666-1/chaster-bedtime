@@ -1458,4 +1458,82 @@ mod home_assistant {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
         }
     }
+
+    #[tokio::test]
+    async fn light_on_before_bedtime_and_overlapping_lights_keep_grace() {
+        use crate::enforcement::Evaluator;
+        use std::time::{Duration, Instant};
+        let (chaster, mock, server) = setup_chaster().await;
+        let app = app(chaster.clone());
+        let directory = ClaimDir::new();
+        let policy =
+            json!({"enabled":true,"entities":[],"graceMinutes":1,"once":{"type":"freeze"}});
+        let response = post_json(&app, "/api/configuration/save", json!({"configurationToken":"token","schedule":schedule(false),"punishmentPolicy":policy})).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        // Light turns on before bedtime: no immediate violation log, but state stays tracked.
+        assert_eq!(
+            event(&app, "one", "light.a", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(mock.0.lock().unwrap().logs.is_empty());
+        let epoch = Instant::now() - Duration::from_secs(70);
+        let mut evaluator = Evaluator::default();
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                .await
+                .is_none()
+        );
+
+        // Bedtime begins while light.a is already on: starts grace from the bedtime entry check.
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = schedule(true);
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                .await
+                .is_some()
+        );
+        assert!(mock.0.lock().unwrap().actions.is_empty());
+
+        // Turning a second light on, waiting a tick, and then turning the first off keeps grace.
+        assert_eq!(
+            event(&app, "one", "light.b", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            evaluator
+                .evaluate(
+                    &chaster,
+                    "one",
+                    "one",
+                    epoch - Duration::from_secs(30),
+                    &directory.0
+                )
+                .await
+                .is_some()
+        );
+        assert!(mock.0.lock().unwrap().actions.is_empty());
+        assert_eq!(
+            event(&app, "one", "light.a", "off", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            evaluator
+                .evaluate(
+                    &chaster,
+                    "one",
+                    "one",
+                    epoch - Duration::from_secs(60),
+                    &directory.0
+                )
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            mock.0.lock().unwrap().actions,
+            vec![("one".into(), json!({"action":{"name":"freeze"}}))]
+        );
+        server.abort();
+    }
 }

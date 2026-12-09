@@ -66,7 +66,8 @@ impl LightStates {
     ) -> Option<(bool, Instant)> {
         if entities.is_empty() {
             let mut on = false;
-            let mut changed = None;
+            let mut earliest_on = None;
+            let mut latest_off = None;
             for ((entry_lock, entry_session, _), (state, seen, since, encrypted)) in &self.0 {
                 if entry_lock != lock
                     || entry_session != session
@@ -76,16 +77,27 @@ impl LightStates {
                     continue;
                 }
                 match state {
-                    Observed::On | Observed::Uncertain => on = true,
-                    Observed::Off => {}
+                    Observed::On | Observed::Uncertain => {
+                        on = true;
+                        earliest_on =
+                            Some(earliest_on.map_or(*since, |old: Instant| old.min(*since)));
+                    }
+                    Observed::Off => {
+                        latest_off =
+                            Some(latest_off.map_or(*since, |old: Instant| old.max(*since)));
+                    }
                     Observed::Unknown => continue,
                 }
-                changed = Some(changed.map_or(*since, |old: Instant| old.max(*since)));
             }
-            return changed.map(|since| (on, since));
+            return if on {
+                earliest_on.map(|since| (true, since))
+            } else {
+                latest_off.map(|since| (false, since))
+            };
         }
         let mut on = false;
-        let mut changed = None;
+        let mut earliest_on = None;
+        let mut latest_off = None;
         for entity in entities {
             let (state, seen, since, encrypted) =
                 self.0.get(&(lock.into(), session.into(), entity.clone()))?;
@@ -95,10 +107,18 @@ impl LightStates {
             {
                 return None;
             }
-            on |= *state == Observed::On;
-            changed = Some(changed.map_or(*since, |old: Instant| old.max(*since)));
+            if *state == Observed::On {
+                on = true;
+                earliest_on = Some(earliest_on.map_or(*since, |old: Instant| old.min(*since)));
+            } else {
+                latest_off = Some(latest_off.map_or(*since, |old: Instant| old.max(*since)));
+            }
         }
-        Some((on, changed?))
+        if on {
+            earliest_on.map(|since| (true, since))
+        } else {
+            latest_off.map(|since| (false, since))
+        }
     }
 }
 

@@ -198,7 +198,7 @@ async fn verified_config(chaster: &Chaster, lock: &str, id: &str) -> Option<Valu
 struct Run {
     timing: TimingState,
     once_claimed: bool,
-    previous: Option<(Value, Value, Instant, Instant, NaiveDate)>,
+    previous: Option<(Value, Value, Instant, NaiveDate)>,
 }
 
 #[derive(Default)]
@@ -250,24 +250,20 @@ impl Evaluator {
             }
             (now, night, continuity)
         };
-        if run
-            .previous
-            .as_ref()
-            .is_none_or(|(p, s, changed, last, old_night)| {
-                p != &config["punishmentPolicy"]
+        if run.previous.as_ref().is_none_or(|(p, s, last, old_night)| {
+            p != &config["punishmentPolicy"]
                     || s != &config["bedtime"]
-                    || *changed != continuity
+                    // Reset only if every currently-on light turned on after the previous check.
+                    || continuity > *last
                     || now.duration_since(*last) > TICK * 2
                     || *old_night != night
-            })
-        {
+        }) {
             run.timing = TimingState::default();
             run.once_claimed = false;
         }
         run.previous = Some((
             config["punishmentPolicy"].clone(),
             config["bedtime"].clone(),
-            continuity,
             now,
             night,
         ));
@@ -346,8 +342,10 @@ impl Evaluator {
             let dispatch_at = Instant::now();
             if dispatch_at.duration_since(now) > TICK
                 || schedule.night(Utc::now()).ok()? != Some(night)
-                || states.aggregate(lock, id, &policy.entities, credential, dispatch_at)
-                    != Some((true, continuity))
+                || !matches!(
+                    states.aggregate(lock, id, &policy.entities, credential, dispatch_at),
+                    Some((true, recheck_since)) if recheck_since <= now
+                )
             {
                 // Keep the reservation even if we skip dispatch; no automatic recovery.
                 return None;
