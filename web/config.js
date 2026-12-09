@@ -79,7 +79,10 @@ async function init() {
     if (typeof token !== 'string' || !token) throw new Error();
     history.replaceState(null, '', location.pathname);
     const response = await fetch('/api/configuration/load', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token }) });
-    if (!response.ok) throw new Error();
+    if (!response.ok) {
+      status.textContent = `Unable to load configuration (HTTP ${response.status}). Reopen this page from Chaster and try again.`;
+      return;
+    }
     const { schedule, secret, canManageSecret } = await response.json();
     document.querySelector('#secret-section').hidden = !canManageSecret;
     document.querySelector('#secret-unavailable').hidden = !!canManageSecret;

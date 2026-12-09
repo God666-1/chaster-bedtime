@@ -241,27 +241,42 @@ async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, S
             let config = value
                 .get("config")
                 .filter(|v| v.is_object())
-                .ok_or(StatusCode::BAD_GATEWAY)?;
+                .ok_or_else(|| {
+                    eprintln!(
+                        "configuration: Chaster response did not contain a configuration object"
+                    );
+                    StatusCode::BAD_GATEWAY
+                })?;
             let slug = chaster
                 .extension_slug
                 .as_deref()
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            if value["extensionSlug"].as_str() != Some(slug)
-                || !matches!(value["role"].as_str(), Some("wearer" | "keyholder"))
-            {
+            if value["extensionSlug"].as_str() != Some(slug) {
+                eprintln!("configuration: extension slug missing or does not match");
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            if !matches!(value["role"].as_str(), Some("wearer" | "keyholder")) {
+                eprintln!("configuration: role missing or unsupported");
                 return Err(StatusCode::UNAUTHORIZED);
             }
             let user = value["user"]
                 .as_str()
                 .filter(|s| crate::lights::safe_id(s))
-                .ok_or(StatusCode::BAD_GATEWAY)?;
+                .ok_or_else(|| {
+                    eprintln!("configuration: user missing or invalid");
+                    StatusCode::BAD_GATEWAY
+                })?;
             let session_id = match value.get("sessionId") {
                 Some(Value::Null) => None,
                 Some(Value::String(id)) if crate::lights::safe_id(id) => Some(id.clone()),
-                _ => return Err(StatusCode::BAD_GATEWAY),
+                _ => {
+                    eprintln!("configuration: session identifier missing or invalid");
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
             };
             if let Some(id) = &session_id {
                 if value["role"].as_str() != Some("keyholder") {
+                    eprintln!("configuration: running session is not being edited as keyholder");
                     return Err(StatusCode::FORBIDDEN);
                 }
                 let response = chaster
@@ -272,6 +287,10 @@ async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, S
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
                 if response.status() != StatusCode::OK {
+                    eprintln!(
+                        "configuration: Chaster session lookup failed ({})",
+                        response.status()
+                    );
                     return Err(StatusCode::BAD_GATEWAY);
                 }
                 let response: Value = response.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -288,6 +307,20 @@ async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, S
                         .and_then(Value::as_str)
                         != Some(user)
                 {
+                    eprintln!(
+                        "configuration: session verification failed (id={}, slug={}, locked={}, lock_id={}, keyholder={})",
+                        session["sessionId"].as_str() == Some(id.as_str()),
+                        session["slug"].as_str() == Some(slug),
+                        session.pointer("/lock/status").and_then(Value::as_str) == Some("locked"),
+                        session
+                            .pointer("/lock/_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(crate::lights::safe_id),
+                        session
+                            .pointer("/lock/keyholder/_id")
+                            .and_then(Value::as_str)
+                            == Some(user)
+                    );
                     return Err(StatusCode::FORBIDDEN);
                 }
             }
@@ -299,8 +332,14 @@ async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, S
         StatusCode::BAD_REQUEST
         | StatusCode::UNAUTHORIZED
         | StatusCode::FORBIDDEN
-        | StatusCode::NOT_FOUND => Err(StatusCode::UNAUTHORIZED),
-        _ => Err(StatusCode::BAD_GATEWAY),
+        | StatusCode::NOT_FOUND => {
+            eprintln!("configuration: Chaster rejected the configuration token");
+            Err(StatusCode::UNAUTHORIZED)
+        }
+        status => {
+            eprintln!("configuration: Chaster configuration lookup failed ({status})");
+            Err(StatusCode::BAD_GATEWAY)
+        }
     }
 }
 
@@ -313,9 +352,12 @@ pub(crate) async fn load(
     let config = &context.config;
     let schedule = config.get("bedtime").cloned().unwrap_or(Value::Null);
     if !schedule.is_null() {
-        let parsed: Schedule =
-            serde_json::from_value(schedule.clone()).map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let parsed: Schedule = serde_json::from_value(schedule.clone()).map_err(|_| {
+            eprintln!("configuration: stored schedule has an unsupported structure");
+            StatusCode::BAD_GATEWAY
+        })?;
         if !parsed.valid() {
+            eprintln!("configuration: stored schedule has invalid values");
             return Err(StatusCode::BAD_GATEWAY);
         }
     }
