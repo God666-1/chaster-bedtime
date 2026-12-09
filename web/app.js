@@ -1,3 +1,55 @@
+function showSchedule(schedule, today) {
+  const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  // UTC is only a calendar helper here: these dates belong to the schedule zone.
+  const calendarDate = (date) => new Date(`${date}T00:00:00Z`);
+  const weeklyPair = (index) => [schedule.weekdays[index], schedule.wakeups?.[index]];
+  const overridePair = (entry) => {
+    if (entry.mode === 'disabled') return [null, null];
+    if (entry.mode !== 'custom') return [entry.time, entry.wakeup];
+    const [bed, wake] = weeklyPair((calendarDate(entry.date).getUTCDay() + 6) % 7);
+    return [entry.time ?? bed, entry.wakeup ?? wake];
+  };
+  const describe = (bed, wake, bedDate = '', wakeDate = '') => {
+    if (!bed && !wake) return 'Disabled';
+    return `Bedtime ${bed ? `${bedDate}${bed}` : 'not set'} · Wake-up ${wake ? `${wakeDate}${wake}` : 'not set'}`;
+  };
+  const fillList = (selector, lines) => {
+    const list = document.querySelector(selector);
+    list.replaceChildren(...lines.map((line) => {
+      const item = document.createElement('li');
+      item.textContent = line;
+      return item;
+    }));
+  };
+
+  const overrides = [...schedule.overrides].sort((a, b) => a.date.localeCompare(b.date));
+  const override = overrides.find((entry) => entry.date === today.date);
+  const tomorrow = calendarDate(today.date);
+  const tonightIndex = (tomorrow.getUTCDay() + 6) % 7;
+  const [, wake] = override ? overridePair(override) : weeklyPair(tonightIndex);
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  const wakeDate = tomorrow.toISOString().split('T')[0];
+  document.querySelector('#schedule-timezone').textContent = `Schedule time zone: ${schedule.timezone}`;
+  const incomplete = (pair) => Boolean(pair[0]) !== Boolean(pair[1]);
+  document.querySelector('#schedule-incomplete').hidden =
+    Boolean(schedule.wakeups) && !days.some((_, index) => incomplete(weeklyPair(index))) &&
+    !overrides.some((entry) => incomplete(overridePair(entry)));
+  document.querySelector('#schedule-tonight').textContent =
+    `${today.date} (${override ? 'date override' : 'weekly schedule'}): ${describe(today.time, wake, `${today.date} `, `${wakeDate} `)}`;
+  fillList('#schedule-weekly', days.map((day, index) => `${day}: ${describe(...weeklyPair(index))}`));
+  fillList('#schedule-overrides', overrides.length
+    ? overrides.map((entry) => {
+      let label = entry.mode === 'disabled' ? 'disabled' : entry.mode === 'custom' ? 'custom' : 'legacy';
+      if (entry.mode === 'custom') {
+        const inherited = [!entry.time && 'bedtime', !entry.wakeup && 'wake-up'].filter(Boolean);
+        if (inherited.length) label += `; ${inherited.join(' and ')} inherited from weekly schedule`;
+      }
+      return `${entry.date} (${label}): ${describe(...overridePair(entry))}`;
+    })
+    : ['No date overrides.']);
+  document.querySelector('#schedule-overview').hidden = false;
+}
+
 async function showSession() {
   const status = document.querySelector('#session-status');
   const fragment = window.location.hash.slice(1);
@@ -24,8 +76,9 @@ async function showSession() {
     } else if (response.status === 400 || response.status === 401) {
       status.textContent = 'Could not verify your session. Reopen Bedtime from Chaster.';
     } else if (response.ok) {
-      const { role, today } = await response.json();
+      const { role, today, schedule } = await response.json();
       status.textContent = `Chaster session verified · ${role}`;
+      if (!today) status.textContent += ' · No valid Bedtime schedule available.';
       if (today) {
         status.textContent += ` · ${today.date} (${today.timezone}): ${today.time ? `bedtime ${today.time}` : 'bedtime disabled'}`;
         if (role === 'keyholder' && today.time && today.instant) {
@@ -39,6 +92,7 @@ async function showSession() {
         } else if (role === 'keyholder' && today.time && !today.instant) {
           status.textContent += ' · Cannot convert this time: it is ambiguous or does not exist in the schedule time zone.';
         }
+        if (schedule) showSchedule(schedule, today);
       }
     } else {
       throw new Error();

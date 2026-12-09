@@ -11,8 +11,22 @@
   <main>
     <p class="eyebrow">Chaster extension</p>
     <h1>Bedtime</h1>
-    <p>Bedtime tracking is not active yet. This preview does not monitor lights or change locks.</p>
+    <p>Open Bedtime from Chaster to view your schedule. This page is read-only.</p>
     <p class="status" id="session-status" role="status">Preview mode. Open Bedtime from an active Chaster lock to check your session.</p>
+    <section id="schedule-overview" aria-labelledby="schedule-heading" hidden>
+      <h2 id="schedule-heading">Schedule overview</h2>
+      <p id="schedule-timezone"></p>
+      <p>Times are local to the schedule time zone. Clock changes can make a time ambiguous or nonexistent.</p>
+      <p id="schedule-incomplete" hidden>Some bedtimes or wake-ups are missing. The keyholder must update the schedule before it can be evaluated.</p>
+      <h3>Tonight</h3>
+      <p id="schedule-tonight"></p>
+      <h3>Weekly schedule</h3>
+      <p>Each row is the day bedtime starts. Wake-up is on the following day.</p>
+      <ul id="schedule-weekly"></ul>
+      <h3>Date overrides</h3>
+      <p>Overrides apply to the bedtime date.</p>
+      <ul id="schedule-overrides"></ul>
+    </section>
     <noscript>JavaScript is required to check your Chaster session.</noscript>
   </main>
 </body>

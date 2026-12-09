@@ -178,7 +178,7 @@ struct SessionRequest {
     main_token: String,
 }
 
-// Only return the role and derived bedtime; never forward upstream lock or user data.
+// Read only the role and configuration container; never forward upstream lock or user data.
 #[derive(Deserialize)]
 struct SessionUpstream {
     role: Role,
@@ -197,6 +197,24 @@ struct SessionView {
     role: Role,
     #[serde(skip_serializing_if = "Option::is_none")]
     today: Option<configuration::Today>,
+    // Only the validated, typed Bedtime schedule—not the Chaster config object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule: Option<configuration::Schedule>,
+}
+
+impl SessionUpstream {
+    fn into_view(self, now: chrono::DateTime<chrono::Utc>) -> SessionView {
+        let schedule = self
+            .session
+            .and_then(|session| session.config.get("bedtime").cloned())
+            .and_then(|value| serde_json::from_value::<configuration::Schedule>(value).ok());
+        let today = schedule.as_ref().and_then(|schedule| schedule.today(now));
+        SessionView {
+            role: self.role,
+            schedule: schedule.filter(|_| today.is_some()),
+            today,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -239,17 +257,7 @@ async fn session(
         StatusCode::OK => upstream
             .json::<SessionUpstream>()
             .await
-            .map(|upstream| {
-                let today = upstream
-                    .session
-                    .and_then(|session| session.config.get("bedtime").cloned())
-                    .and_then(|value| serde_json::from_value::<configuration::Schedule>(value).ok())
-                    .and_then(|schedule| schedule.today(chrono::Utc::now()));
-                Json(SessionView {
-                    role: upstream.role,
-                    today,
-                })
-            })
+            .map(|upstream| Json(upstream.into_view(chrono::Utc::now())))
             .map_err(|_| StatusCode::BAD_GATEWAY),
         StatusCode::BAD_REQUEST
         | StatusCode::UNAUTHORIZED
@@ -265,5 +273,7 @@ mod crypto;
 mod enforcement;
 mod lights;
 mod punishments;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod tests;
