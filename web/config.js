@@ -80,7 +80,9 @@ async function init() {
     history.replaceState(null, '', location.pathname);
     const response = await fetch('/api/configuration/load', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token }) });
     if (!response.ok) throw new Error();
-    const { schedule, secret } = await response.json();
+    const { schedule, secret, canManageSecret } = await response.json();
+    document.querySelector('#secret-section').hidden = !canManageSecret;
+    document.querySelector('#secret-unavailable').hidden = !!canManageSecret;
     document.querySelector('#secret').value = secret || '';
     if (schedule) {
       document.querySelector('#timezone').value = schedule.timezone;

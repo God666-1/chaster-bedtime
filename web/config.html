@@ -22,13 +22,17 @@
       <p>Each date replaces the night starting on that date. Leave both times empty to disable it.</p>
       <div id="overrides"></div>
       <button type="button" id="add">Add date</button>
+      <section id="secret-section" hidden>
       <h2>Home Assistant secret</h2>
-      <p>This bearer secret is visible to Chaster-authorized configuration editors. Generate a unique secret for each lock and copy it to Home Assistant. Shared-lock templates copy the secret: regenerate it on each running lock after loading the template. Anyone with the secret and lock ID can send events.</p>
+      <p>Only the verified keyholder of this running lock can manage this secret. Anyone with the secret and lock ID can send events.</p>
       <label>Secret (64 lowercase hexadecimal characters)
         <input id="secret" autocomplete="off" spellcheck="false" pattern="[0-9a-f]{64}" readonly>
       </label>
       <button type="button" id="generate-secret">Generate new secret</button>
-      <p>Use Chaster's Save button to save these settings. Copy a newly generated secret only after the save succeeds.</p>
+      <p>Copy a newly generated secret only after saving succeeds.</p>
+      </section>
+      <p id="secret-unavailable" hidden>A Home Assistant secret can be configured by the keyholder after the lock starts.</p>
+      <p>Use Chaster's Save button to save these settings.</p>
     </form>
   </main>
 </body>

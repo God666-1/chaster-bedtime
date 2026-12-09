@@ -335,7 +335,9 @@ pub(crate) async fn load(
         }
         _ => return Err(StatusCode::BAD_GATEWAY),
     };
-    Ok(Json(json!({ "schedule": schedule, "secret": secret })))
+    Ok(Json(
+        json!({ "schedule": schedule, "secret": secret, "canManageSecret": context.session_id.is_some() }),
+    ))
 }
 
 pub(crate) async fn save(
