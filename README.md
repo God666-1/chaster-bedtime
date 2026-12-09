@@ -1,14 +1,16 @@
 # Bedtime for Chaster
 
-A Chaster extension in Rust (Axum). It stores a per-session nighttime schedule in Chaster and accepts Home Assistant light events. It can record nighttime violations and opt-in dry-run proposals in lock history, but **never changes the lock or adds lock time**. It does not send reminders or control Home Assistant.
+A Chaster extension in Rust (Axum). It stores a per-session nighttime schedule in Chaster, accepts Home Assistant light events, and can apply opt-in punishments to a running lock. It does not send schedule reminders or control Home Assistant.
 
-## Punishment timing dry run (history only)
+## Punishments
 
-The evaluator is off by default. To make it available, set `BEDTIME_DRY_RUN_CLAIM_DIR` to an existing, private, writable directory on persistent storage before starting the server. Run a single evaluator instance. Keep the files in this directory: they reserve once-per-night attempts by lock and local bedtime date, including when a history write fails or its outcome is uncertain.
+Set `BEDTIME_PUNISHMENT_CLAIM_DIR` to an existing, private, writable directory on persistent storage to enable the worker. Use one evaluator instance and keep the claim files: they prevent duplicate or excessive actions, including on restart. Missing or invalid claim storage prevents dispatch.
 
-In a running lock's configuration, the verified wearer or keyholder can enable **Bedtime punishment dry run**, subject to Chaster's configuration permissions, list the monitored `light.*` entities, and set grace and either or both cadences. Each enabled cadence has its own proposed add-time amount. Once-per-night is eligible after grace; the first repeat is eligible after grace **plus** one repeat interval. Both may be reported in one history entry. Real lock actions are not implemented.
+On a running lock, a verified wearer or keyholder can opt in through Chaster's configuration flow. Old dry-run policies are ignored; **no existing test configuration becomes live automatically**. List the monitored `light.*` entities, set a grace period, and choose once per night, recurring, or both. Each cadence can perform one action: add time, freeze, or hide the timer. Bedtime never automatically reverses these actions.
 
-Send authenticated `/api/lights` events on changes and send a current-state heartbeat for **each** listed entity (including `off`) at least once per minute. Send `unknown` or `unavailable` when appropriate. All listed lights must have known observations less than three minutes old under the current Home Assistant credential, and at least one must be on. The evaluator re-checks the live Chaster session and schedule before considering a proposal. It starts timing from the first verified eligible observation, conservatively restarts grace on monitored state changes or gaps in verification, and does not backfill missed intervals. Restarting the process discards observations and repeat timing. The separate existing `bedtime violated` edge history is unchanged by this opt-in.
+The once-per-night action is eligible at the end of grace; the first repeat is eligible one interval later. Repeats use a minimum interval of 15 minutes. There are at most three repeat attempts and one once-per-night attempt per bedtime date, a maximum of 30 minutes added per action, and a total of 60 minutes per night. Attempts are spaced across restarts and policy changes. Unconfirmed actions are not retried and block further attempts for that bedtime date. Check Chaster history to verify the outcome.
+
+Send authenticated `/api/lights` events on changes and a current-state heartbeat for **each** listed entity at least once per minute, including when off. Report `unknown` or `unavailable` when appropriate. The worker rechecks the live lock and schedule, requires every listed light to have a known observation less than three minutes old, and requires at least one to be on. It does not backfill missed intervals. Light observations and grace timing are lost on restart; the action ledger persists. State or schedule changes can race with the final check and Chaster action request. The separate `bedtime violated` light-on history entry is unchanged.
 
 | Route | Purpose |
 | --- | --- |
