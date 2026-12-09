@@ -63,6 +63,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     eprintln!("Bedtime listening on {}", listener.local_addr()?);
+    if let Some(directory) =
+        env::var_os("BEDTIME_DRY_RUN_CLAIM_DIR").filter(|path| !path.is_empty())
+    {
+        let directory = std::path::PathBuf::from(directory);
+        if !directory.is_dir() {
+            return Err("BEDTIME_DRY_RUN_CLAIM_DIR must be an existing directory".into());
+        }
+        if chaster.developer_token.is_some() {
+            tokio::spawn(dry_run::run(chaster.clone(), directory));
+        }
+    }
     axum::serve(listener, app(chaster)).await?;
     Ok(())
 }
@@ -251,7 +262,7 @@ mod configuration;
 mod crypto;
 mod lights;
 
-#[cfg(test)]
+mod dry_run;
 mod punishments;
 #[cfg(test)]
 mod tests;

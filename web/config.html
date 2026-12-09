@@ -34,6 +34,18 @@
       </section>
       <p id="secret-unavailable" hidden>A Home Assistant secret is available to the verified wearer or keyholder after the lock starts.</p>
       <p>Use Chaster's Save button to save these settings.</p>
+      <fieldset id="dry-run" hidden disabled>
+        <legend>Bedtime punishment dry run (history only)</legend>
+        <p>No lock action is taken. The server must also have dry runs enabled. Every listed light must send fresh state, including when it is off.</p>
+        <label><input type="checkbox" id="dry-enabled"> Enable dry run for this lock</label>
+        <label>Light entities (comma-separated) <input id="dry-entities" placeholder="light.bedroom, light.hall"></label>
+        <label>Grace (minutes) <input id="dry-grace" type="number" min="0" max="1440" value="5" required></label>
+        <label><input type="checkbox" id="dry-once"> Once per night after grace</label>
+        <label>Once: proposed Add lock time (minutes) <input id="dry-once-minutes" type="number" min="1" max="1440" value="5" required></label>
+        <label><input type="checkbox" id="dry-repeat"> Repeat during a continued violation</label>
+        <label>Repeat interval (minutes) <input id="dry-interval" type="number" min="1" max="1440" value="10" required></label>
+        <label>Repeat: proposed Add lock time (minutes) <input id="dry-repeat-minutes" type="number" min="1" max="1440" value="5" required></label>
+      </fieldset>
     </form>
   </main>
 </body>

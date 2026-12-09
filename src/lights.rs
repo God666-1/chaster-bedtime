@@ -26,10 +26,50 @@ enum Observed {
     Off,
     On,
     Uncertain,
+    Unknown,
 }
 
 #[derive(Default)]
-pub(crate) struct LightStates(HashMap<(String, String, String), (Observed, Instant)>);
+pub(crate) struct LightStates(
+    HashMap<(String, String, String), (Observed, Instant, Instant, String)>,
+);
+
+impl LightStates {
+    pub(crate) fn sessions(&self, now: Instant) -> HashSet<(String, String)> {
+        self.0
+            .iter()
+            .filter(|(_, (_, seen, _, _))| {
+                now.saturating_duration_since(*seen) < crate::dry_run::FRESHNESS
+            })
+            .map(|((lock, session, _), _)| (lock.clone(), session.clone()))
+            .collect()
+    }
+
+    pub(crate) fn aggregate(
+        &self,
+        lock: &str,
+        session: &str,
+        entities: &[String],
+        credential: &str,
+        now: Instant,
+    ) -> Option<(bool, Instant)> {
+        let mut on = false;
+        let mut changed = None;
+        for entity in entities {
+            let (state, seen, since, encrypted) =
+                self.0.get(&(lock.into(), session.into(), entity.clone()))?;
+            if matches!(state, Observed::Uncertain | Observed::Unknown)
+                || encrypted != credential
+                || now.saturating_duration_since(*seen) >= crate::dry_run::FRESHNESS
+            {
+                return None;
+            }
+            on |= *state == Observed::On;
+            changed = Some(changed.map_or(*since, |old: Instant| old.max(*since)));
+        }
+        Some((on, changed?))
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +85,8 @@ pub(crate) struct Event {
 enum LightState {
     On,
     Off,
+    #[serde(alias = "unavailable")]
+    Unknown,
 }
 
 pub(crate) fn safe_id(s: &str) -> bool {
@@ -200,14 +242,14 @@ pub(crate) async fn event(
     let id = find_session(&chaster, slug, &event.lock_id, developer).await?;
     authenticated_session(&chaster, &id, slug, developer, &event).await?;
     // Only authenticated callers may occupy the serialized section.
-    let mut states = chaster
-        .light_states
-        .try_lock()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut states = chaster.light_states.lock().await;
     // Configuration, lock status, and token may have changed while waiting for serialization.
     let session = authenticated_session(&chaster, &id, slug, developer, &event).await?;
     let now = Instant::now();
-    states.0.retain(|_, (state, touched)| {
+    let credential = session["config"]["homeAssistantSecretEncrypted"]
+        .as_str()
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    states.0.retain(|_, (state, touched, _, _)| {
         *state == Observed::Uncertain || now.duration_since(*touched) < STATE_TTL
     });
     let key = (event.lock_id, id.clone(), event.entity_id);
@@ -215,11 +257,20 @@ pub(crate) async fn event(
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let on = event.new_state == LightState::On;
+    if event.new_state == LightState::Unknown
+        && states
+            .0
+            .get(&key)
+            .is_some_and(|(state, _, _, _)| *state == Observed::Uncertain)
+    {
+        // Unknown is not proof of an off transition after an ambiguous history write.
+        return Ok(StatusCode::NO_CONTENT);
+    }
     if on
         && states
             .0
             .get(&key)
-            .is_some_and(|(state, _)| *state == Observed::Uncertain)
+            .is_some_and(|(state, _, _, _)| *state == Observed::Uncertain)
     {
         return Err(StatusCode::CONFLICT);
     }
@@ -227,7 +278,7 @@ pub(crate) async fn event(
         && !states
             .0
             .get(&key)
-            .is_some_and(|(state, _)| *state == Observed::On)
+            .is_some_and(|(state, _, _, _)| *state == Observed::On)
     {
         let schedule: Schedule = serde_json::from_value(
             session
@@ -242,7 +293,10 @@ pub(crate) async fn event(
         if nighttime {
             let url = session_url(&chaster, &id, &["logs", "custom"])?;
             // Reserve before awaiting: cancellation during a write is also an uncertain outcome.
-            let previous = states.0.insert(key.clone(), (Observed::Uncertain, now));
+            let previous = states.0.insert(
+                key.clone(),
+                (Observed::Uncertain, now, now, credential.into()),
+            );
             let response = chaster.client.post(url).bearer_auth(developer).json(&json!({"title":"bedtime violated", "description":"Light turned on during nighttime.", "role":"extension"})).send().await;
             match response {
                 Ok(response) if response.status() == StatusCode::CREATED => {}
@@ -261,8 +315,22 @@ pub(crate) async fn event(
             }
         }
     }
+    let observed = match event.new_state {
+        LightState::On => Observed::On,
+        LightState::Off => Observed::Off,
+        LightState::Unknown => Observed::Unknown,
+    };
+    let since = states
+        .0
+        .get(&key)
+        .filter(|(state, seen, _, encrypted)| {
+            *state == observed
+                && encrypted == credential
+                && now.duration_since(*seen) < crate::dry_run::FRESHNESS
+        })
+        .map_or(now, |(_, _, since, _)| *since);
     states
         .0
-        .insert(key, (if on { Observed::On } else { Observed::Off }, now));
+        .insert(key, (observed, now, since, credential.into()));
     Ok(StatusCode::NO_CONTENT)
 }

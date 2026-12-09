@@ -170,7 +170,7 @@ async fn configuration_roundtrip_uses_wrapped_body_and_hides_context() {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         to_bytes(response.into_body(), 1024).await.unwrap(),
-        r#"{"canManageSecret":false,"schedule":null,"secret":null}"#
+        r#"{"canManageDryRun":false,"canManageSecret":false,"punishmentDryRun":null,"schedule":null,"secret":null}"#
     );
     let schedule = serde_json::json!({"timezone":"Europe/Berlin","weekdays":["22:00",null,null,null,null,null,null],"wakeups":["07:00",null,null,null,null,null,null],"overrides":[{"date":"2026-12-09","time":null},{"date":"2026-12-10","time":"23:15","wakeup":"07:00"}]});
     let body = serde_json::json!({"configurationToken":"abc","schedule":schedule});
@@ -451,10 +451,12 @@ mod home_assistant {
         Json(body): Json<Value>,
     ) -> StatusCode {
         auth(&headers);
-        assert_eq!(
-            body,
-            json!({"title":"bedtime violated","description":"Light turned on during nighttime.","role":"extension"})
-        );
+        if body["title"] != "Bedtime punishment dry run" {
+            assert_eq!(
+                body,
+                json!({"title":"bedtime violated","description":"Light turned on during nighttime.","role":"extension"})
+            );
+        }
         let mut data = mock.0.lock().unwrap();
         data.logs.push((id, body));
         data.log_status
@@ -480,6 +482,10 @@ mod home_assistant {
         StatusCode::OK
     }
     async fn setup() -> (Router, Mock, tokio::task::JoinHandle<()>) {
+        let (chaster, mock, server) = setup_chaster().await;
+        (app(chaster), mock, server)
+    }
+    async fn setup_chaster() -> (Chaster, Mock, tokio::task::JoinHandle<()>) {
         let mock = Mock::new();
         let router = Router::new()
             .route("/sessions/search", post(search))
@@ -495,7 +501,7 @@ mod home_assistant {
             Some("developer-test-token".into()),
         );
         chaster.extension_sessions_url = Url::parse(&format!("{base}/sessions/")).unwrap();
-        (app(chaster), mock, server)
+        (chaster, mock, server)
     }
     async fn post_json(app: &Router, path: &str, body: Value) -> Response {
         app.clone()
@@ -641,6 +647,8 @@ mod home_assistant {
             serde_json::from_slice(&to_bytes(wearer.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(wearer["secret"], SECRET);
         assert_eq!(wearer["canManageSecret"], true);
+        assert_eq!(wearer["canManageDryRun"], false);
+        assert_eq!(post_json(&app, "/api/configuration/save", json!({"configurationToken":"wearer","schedule":schedule(false),"punishmentDryRun":{"enabled":false,"entities":[],"graceMinutes":0}})).await.status(), StatusCode::FORBIDDEN);
 
         let other = post_json(
             &app,
@@ -818,6 +826,77 @@ mod home_assistant {
     }
 
     #[tokio::test]
+    async fn dry_run_requires_all_fresh_states_and_claim_survives_evaluator_restart() {
+        use std::time::Instant;
+        let (chaster, mock, server) = setup_chaster().await;
+        let app = app(chaster.clone());
+        let directory = std::env::temp_dir().join(format!(
+            "bedtime-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let policy = json!({"enabled":true,"entities":["light.a","light.b"],"graceMinutes":0,"once":{"type":"addTime","minutes":5},"repeat":{"intervalMinutes":10,"action":{"type":"addTime","minutes":2}}});
+        let response = post_json(&app, "/api/configuration/save", json!({"configurationToken":"token","schedule":schedule(true),"punishmentDryRun":policy})).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let epoch = Instant::now();
+        let mut evaluator = crate::dry_run::Evaluator::default();
+        assert_eq!(
+            event(&app, "one", "light.a", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            event(&app, "one", "light.b", "unavailable", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory)
+                .await
+                .is_none()
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 1); // Only the legacy edge event.
+        assert_eq!(
+            event(&app, "one", "light.b", "off", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            mock.0.lock().unwrap().logs[1].1["description"],
+            "Once per night: would add 5 minute(s) of lock time. No lock action taken."
+        );
+        let mut restarted = crate::dry_run::Evaluator::default();
+        assert!(
+            restarted
+                .evaluate(&chaster, "one", "one", epoch, &directory)
+                .await
+                .is_some()
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 2);
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = schedule(false);
+        assert!(
+            restarted
+                .evaluate(&chaster, "one", "one", epoch, &directory)
+                .await
+                .is_none()
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 2);
+        std::fs::remove_dir_all(directory).unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn pagination_and_invalid_requests_fail_closed() {
         let (app, mock, server) = setup().await;
         mock.0.lock().unwrap().pages = Some(vec![
@@ -848,9 +927,10 @@ mod home_assistant {
             event(&app, "one", "switch.a", "on", SECRET).await,
             StatusCode::BAD_REQUEST
         );
+        mock.0.lock().unwrap().pages = None;
         assert_eq!(
             event(&app, "one", "light.a", "unknown", SECRET).await,
-            StatusCode::UNPROCESSABLE_ENTITY
+            StatusCode::NO_CONTENT
         );
         assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
         server.abort();

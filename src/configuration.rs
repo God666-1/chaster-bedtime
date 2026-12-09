@@ -21,6 +21,8 @@ pub(crate) struct SaveRequest {
     schedule: Schedule,
     #[serde(default)]
     secret: Option<String>,
+    #[serde(default)]
+    punishment_dry_run: Option<crate::dry_run::Policy>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -133,6 +135,13 @@ impl Schedule {
     }
 
     pub(crate) fn nighttime(&self, now: chrono::DateTime<chrono::Utc>) -> Result<bool, ()> {
+        self.night(now).map(|night| night.is_some())
+    }
+
+    pub(crate) fn night(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<NaiveDate>, ()> {
         use chrono::TimeZone;
         if !self.complete() {
             return Err(());
@@ -162,14 +171,15 @@ impl Schedule {
                 if end <= start {
                     return Err(());
                 }
-                intervals.push((start, end));
+                intervals.push((day, start, end));
             }
         }
         // Evaluate both intervals before taking their union, so an ambiguous or
         // nonexistent endpoint in either one still fails closed.
         Ok(intervals
-            .iter()
-            .any(|(start, end)| *start <= now && now < *end))
+            .into_iter()
+            .rev()
+            .find_map(|(day, start, end)| (start <= now && now < end).then_some(day)))
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -241,6 +251,7 @@ struct ConfigContext {
     config: Value,
     session_id: Option<String>,
     can_manage_secret: bool,
+    can_manage_dry_run: bool,
 }
 
 async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, StatusCode> {
@@ -346,6 +357,8 @@ async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, S
                 config: config.clone(),
                 session_id,
                 can_manage_secret,
+                can_manage_dry_run: can_manage_secret
+                    && value["role"].as_str() == Some("keyholder"),
             })
         }
         StatusCode::BAD_REQUEST
@@ -398,7 +411,9 @@ pub(crate) async fn load(
         _ => return Err(StatusCode::BAD_GATEWAY),
     };
     Ok(Json(
-        json!({ "schedule": schedule, "secret": secret, "canManageSecret": context.can_manage_secret }),
+        json!({ "schedule": schedule, "secret": secret, "canManageSecret": context.can_manage_secret,
+            "canManageDryRun": context.can_manage_dry_run,
+            "punishmentDryRun": if context.can_manage_dry_run && config["punishmentDryRunSession"].as_str() == context.session_id.as_deref() { &config["punishmentDryRun"] } else { &Value::Null } }),
     ))
 }
 
@@ -414,8 +429,22 @@ pub(crate) async fn save(
     if request.secret.is_some() && !context.can_manage_secret {
         return Err(StatusCode::FORBIDDEN);
     }
+    if request.punishment_dry_run.is_some() && !context.can_manage_dry_run {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let mut config = context.config;
+    if let Some(policy) = request.punishment_dry_run {
+        if !policy.valid() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        config["punishmentDryRun"] =
+            serde_json::to_value(policy).map_err(|_| StatusCode::BAD_REQUEST)?;
+        config["punishmentDryRunSession"] = json!(context.session_id);
+    }
     if context.session_id.is_none() {
+        let object = config.as_object_mut().ok_or(StatusCode::BAD_GATEWAY)?;
+        object.remove("punishmentDryRun");
+        object.remove("punishmentDryRunSession");
         config
             .as_object_mut()
             .ok_or(StatusCode::BAD_GATEWAY)?

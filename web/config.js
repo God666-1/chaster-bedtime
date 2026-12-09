@@ -95,13 +95,43 @@ function finishSave(event, text) {
   status.textContent = text;
   if (!send(event)) status.textContent += ' Could not notify Chaster; reopen this page to check the schedule.';
 }
-async function saveSchedule(schedule, secret) {
+const dryField = name => document.querySelector(`#dry-${name}`);
+function loadDryRun(allowed, policy) {
+  const section = document.querySelector('#dry-run');
+  if (!section || !allowed) return;
+  section.hidden = false;
+  section.disabled = false;
+  if (!policy) return;
+  dryField('enabled').checked = policy.enabled;
+  dryField('entities').value = policy.entities.join(', ');
+  dryField('grace').value = policy.graceMinutes;
+  dryField('once').checked = !!policy.once;
+  dryField('repeat').checked = !!policy.repeat;
+  if (policy.once) dryField('once-minutes').value = policy.once.minutes;
+  if (policy.repeat) {
+    dryField('interval').value = policy.repeat.intervalMinutes;
+    dryField('repeat-minutes').value = policy.repeat.action.minutes;
+  }
+}
+function readDryRun() {
+  const section = document.querySelector('#dry-run');
+  if (!section || section.hidden) return undefined;
+  const action = name => ({ type: 'addTime', minutes: Number(dryField(`${name}-minutes`).value) });
+  return {
+    enabled: dryField('enabled').checked,
+    entities: dryField('entities').value.split(',').map(name => name.trim()).filter(Boolean),
+    graceMinutes: Number(dryField('grace').value),
+    once: dryField('once').checked ? action('once') : null,
+    repeat: dryField('repeat').checked ? { intervalMinutes: Number(dryField('interval').value), action: action('repeat') } : null,
+  };
+}
+async function saveSchedule(schedule, secret, punishmentDryRun) {
   const controller = new AbortController();
   let timer;
   try {
     // The server can make four upstream requests, each with a five-second timeout.
     return await Promise.race([
-      fetch('/api/configuration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token, schedule, ...(secret ? { secret } : {}) }), signal: controller.signal }),
+      fetch('/api/configuration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token, schedule, punishmentDryRun, ...(secret ? { secret } : {}) }), signal: controller.signal }),
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
@@ -126,7 +156,8 @@ async function init() {
       status.textContent = `Unable to load configuration (HTTP ${response.status}). Reopen this page from Chaster and try again.`;
       return;
     }
-    const { schedule, secret, canManageSecret } = await response.json();
+    const { schedule, secret, canManageSecret, canManageDryRun, punishmentDryRun } = await response.json();
+    loadDryRun(canManageDryRun, punishmentDryRun);
     document.querySelector('#secret-section').hidden = !canManageSecret;
     document.querySelector('#secret-unavailable').hidden = !!canManageSecret;
     document.querySelector('#secret').value = secret || '';
@@ -187,7 +218,12 @@ window.addEventListener('message', async e => {
         return { date: date.value, mode: disabled.checked ? 'disabled' : 'custom', time: disabled.checked ? null : time.value || null, wakeup: disabled.checked ? null : wakeup.value || null };
       }),
     };
-    const response = await saveSchedule(schedule, document.querySelector('#secret').value);
+    const dryRun = readDryRun();
+    if (dryRun?.enabled && (!dryRun.entities.length || (!dryRun.once && !dryRun.repeat))) {
+      finishSave('save_failed', 'Dry run needs at least one light and one cadence.');
+      return;
+    }
+    const response = await saveSchedule(schedule, document.querySelector('#secret').value, dryRun);
     if (response.ok) {
       finishSave('save_success', 'Saved.');
     } else if (response.status === 400 || response.status === 413 || response.status === 422) {
