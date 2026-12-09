@@ -56,14 +56,14 @@ async function saveSchedule(schedule, secret) {
   const controller = new AbortController();
   let timer;
   try {
-    // The server can make two upstream requests, each with a five-second timeout.
+    // The server can make four upstream requests, each with a five-second timeout.
     return await Promise.race([
       fetch('/api/configuration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token, schedule, ...(secret ? { secret } : {}) }), signal: controller.signal }),
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
           reject(new Error('timeout'));
-        }, 15000);
+        }, 25000);
       }),
     ]);
   } finally {

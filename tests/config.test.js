@@ -237,7 +237,7 @@ test('times out a hung save even if fetch ignores abort, and blocks another unti
   assert.equal(env.elements.status.textContent, 'Saving…');
   assert.equal(env.timers.size, 1);
   const timer = [...env.timers.values()][0];
-  assert.equal(timer.ms, 15000);
+  assert.equal(timer.ms, 25000);
   await env.send(); // Duplicate while pending is ignored.
   assert.equal(env.calls.length, 2);
   timer.callback();
