@@ -1558,4 +1558,81 @@ mod home_assistant {
         );
         server.abort();
     }
+
+    #[tokio::test]
+    async fn resaving_schedule_with_same_secret_keeps_active_light_observations() {
+        use crate::enforcement::Evaluator;
+        use std::time::Instant;
+        let (chaster, mock, server) = setup_chaster().await;
+        let app = app(chaster.clone());
+        let directory = ClaimDir::new();
+        let policy =
+            json!({"enabled":true,"entities":[],"graceMinutes":0,"once":{"type":"freeze"}});
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/configuration/save",
+                json!({"configurationToken":"token","schedule":schedule(false),"punishmentPolicy":policy,"secret":SECRET})
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        let first_ciphertext =
+            mock.0.lock().unwrap().configs["one"]["homeAssistantSecretEncrypted"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert_eq!(
+            event(&app, "one", "light.a", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+
+        // Resave schedule with the same secret: produces a new ciphertext nonce, but keeps light.a valid.
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/configuration/save",
+                json!({"configurationToken":"token","schedule":schedule(true),"punishmentPolicy":policy,"secret":SECRET})
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        let second_ciphertext =
+            mock.0.lock().unwrap().configs["one"]["homeAssistantSecretEncrypted"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert_ne!(first_ciphertext, second_ciphertext);
+        assert!(
+            Evaluator::default()
+                .evaluate(&chaster, "one", "one", Instant::now(), &directory.0)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            mock.0.lock().unwrap().actions,
+            vec![("one".into(), json!({"action":{"name":"freeze"}}))]
+        );
+
+        // Rotating to a different secret still invalidates observations from the old secret.
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/configuration/save",
+                json!({"configurationToken":"token","schedule":schedule(true),"punishmentPolicy":policy,"secret":OTHER_SECRET})
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            Evaluator::default()
+                .evaluate(&chaster, "one", "one", Instant::now(), &directory.0)
+                .await
+                .is_none()
+        );
+        server.abort();
+    }
 }

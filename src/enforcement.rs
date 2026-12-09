@@ -262,9 +262,13 @@ impl Evaluator {
             }
             return None;
         };
-        let Some(credential) = config["homeAssistantSecretEncrypted"].as_str() else {
+        let key = chaster.master_key.as_ref()?;
+        let Some(credential) = config["homeAssistantSecretEncrypted"]
+            .as_str()
+            .and_then(|ct| crate::crypto::secret_fingerprint(key, id, ct))
+        else {
             if crate::logging::debug_enabled() {
-                eprintln!("punishments: missing encrypted credential on session");
+                eprintln!("punishments: missing or invalid encrypted credential on session");
             }
             return None;
         };
@@ -338,13 +342,13 @@ impl Evaluator {
         // Re-verify upstream immediately before committing a due reservation. Never hold
         // the light mutex while awaiting disk I/O or an upstream response in this worker.
         let unchanged = |latest: &Value| {
-            ![
-                "bedtime",
-                "punishmentPolicy",
-                "homeAssistantSecretEncrypted",
-            ]
-            .iter()
-            .any(|key| latest[key] != config[key])
+            !["bedtime", "punishmentPolicy"]
+                .iter()
+                .any(|key| latest[key] != config[key])
+                && latest["homeAssistantSecretEncrypted"]
+                    .as_str()
+                    .and_then(|ct| crate::crypto::secret_fingerprint(key, id, ct))
+                    == Some(credential)
         };
         if !unchanged(&verified_config(chaster, lock, id).await?) {
             return None;

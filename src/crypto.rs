@@ -1,5 +1,5 @@
 use ring::{
-    aead,
+    aead, digest,
     rand::{SecureRandom, SystemRandom},
 };
 
@@ -58,4 +58,24 @@ pub(crate) fn decrypt(key_bytes: &[u8; 32], session_id: &str, ciphertext: &str) 
         )
         .ok()?;
     String::from_utf8(plain.to_vec()).ok()
+}
+
+pub(crate) fn secret_fingerprint(
+    key_bytes: &[u8; 32],
+    session_id: &str,
+    ciphertext: &str,
+) -> Option<[u8; 32]> {
+    let plain = decrypt(key_bytes, session_id, ciphertext)
+        .filter(|s| crate::configuration::valid_secret(s))?;
+    digest::digest(&digest::SHA256, plain.as_bytes())
+        .as_ref()
+        .try_into()
+        .ok()
+}
+
+pub(crate) fn plain_fingerprint(secret: &str) -> [u8; 32] {
+    digest::digest(&digest::SHA256, secret.as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 digest is 32 bytes")
 }

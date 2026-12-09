@@ -30,8 +30,8 @@ enum Observed {
 }
 
 type LightKey = (String, String, String);
-// Observed state, last observation, last state change, and credential fingerprint.
-type LightObservation = (Observed, Instant, Instant, String);
+// Observed state, last observation, last state change, and secret fingerprint.
+type LightObservation = (Observed, Instant, Instant, [u8; 32]);
 
 #[derive(Default)]
 pub(crate) struct LightStates(HashMap<LightKey, LightObservation>);
@@ -61,7 +61,7 @@ impl LightStates {
         lock: &str,
         session: &str,
         entities: &[String],
-        credential: &str,
+        credential: [u8; 32],
         now: Instant,
     ) -> Option<(bool, Instant)> {
         if entities.is_empty() {
@@ -71,7 +71,7 @@ impl LightStates {
             for ((entry_lock, entry_session, _), (state, seen, since, encrypted)) in &self.0 {
                 if entry_lock != lock
                     || entry_session != session
-                    || encrypted != credential
+                    || *encrypted != credential
                     || now.saturating_duration_since(*seen) >= STATE_TTL
                 {
                     continue;
@@ -102,7 +102,7 @@ impl LightStates {
             let (state, seen, since, encrypted) =
                 self.0.get(&(lock.into(), session.into(), entity.clone()))?;
             if matches!(state, Observed::Uncertain | Observed::Unknown)
-                || encrypted != credential
+                || *encrypted != credential
                 || now.saturating_duration_since(*seen) >= STATE_TTL
             {
                 return None;
@@ -342,11 +342,10 @@ pub(crate) async fn event(
     // Only authenticated callers may occupy the serialized section.
     let mut states = chaster.light_states.lock().await;
     // Configuration, lock status, and token may have changed while waiting for serialization.
-    let session = authenticated_session(&chaster, &id, slug, developer, &event).await?;
+    let _session = authenticated_session(&chaster, &id, slug, developer, &event).await?;
+    let session = &_session;
     let now = Instant::now();
-    let credential = session["config"]["homeAssistantSecretEncrypted"]
-        .as_str()
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let credential = crate::crypto::plain_fingerprint(&event.secret);
     states.0.retain(|_, (state, touched, _, _)| {
         *state == Observed::Uncertain || now.duration_since(*touched) < STATE_TTL
     });
@@ -404,10 +403,9 @@ pub(crate) async fn event(
         if nighttime {
             let url = session_url(&chaster, &id, &["logs", "custom"])?;
             // Reserve before awaiting: cancellation during a write is also an uncertain outcome.
-            let previous = states.0.insert(
-                key.clone(),
-                (Observed::Uncertain, now, now, credential.into()),
-            );
+            let previous = states
+                .0
+                .insert(key.clone(), (Observed::Uncertain, now, now, credential));
             let response = chaster.client.post(url).bearer_auth(developer).json(&json!({"title":"bedtime violated", "description":"Light turned on during nighttime.", "role":"extension"})).send().await;
             match response {
                 Ok(response) if response.status() == StatusCode::CREATED => {
@@ -466,12 +464,10 @@ pub(crate) async fn event(
         .0
         .get(&key)
         .filter(|(state, seen, _, encrypted)| {
-            *state == observed && encrypted == credential && now.duration_since(*seen) < STATE_TTL
+            *state == observed && *encrypted == credential && now.duration_since(*seen) < STATE_TTL
         })
         .map_or(now, |(_, _, since, _)| *since);
-    states
-        .0
-        .insert(key, (observed, now, since, credential.into()));
+    states.0.insert(key, (observed, now, since, credential));
     if crate::logging::debug_enabled() {
         eprintln!(
             "lights: recorded state={state_label} changed={}",
