@@ -203,6 +203,7 @@ async fn verified_config(chaster: &Chaster, lock: &str, id: &str) -> Option<Valu
 struct Run {
     timing: TimingState,
     once_claimed: bool,
+    violation_logged: bool,
     previous: Option<(Value, Value, Instant, NaiveDate)>,
 }
 
@@ -309,6 +310,7 @@ impl Evaluator {
         }) {
             run.timing = TimingState::default();
             run.once_claimed = false;
+            run.violation_logged = false;
         }
         run.previous = Some((
             config["punishmentPolicy"].clone(),
@@ -330,7 +332,8 @@ impl Evaluator {
             },
             run.once_claimed, // Cache only an already-durable reservation.
         );
-        if !due.once && !due.repeat {
+        let need_violation_log = due.grace_elapsed && !run.violation_logged;
+        if !need_violation_log && !due.once && !due.repeat {
             if crate::logging::debug_enabled() {
                 eprintln!(
                     "punishments: light on during night={night}; waiting for grace/interval (grace_minutes={})",
@@ -339,7 +342,7 @@ impl Evaluator {
             }
             return Some(());
         }
-        // Re-verify upstream immediately before committing a due reservation. Never hold
+        // Re-verify upstream immediately before committing a due log or reservation. Never hold
         // the light mutex while awaiting disk I/O or an upstream response in this worker.
         let unchanged = |latest: &Value| {
             !["bedtime", "punishmentPolicy"]
@@ -354,45 +357,115 @@ impl Evaluator {
             return None;
         }
         let developer = chaster.developer_token.as_deref()?;
-        let mut candidates = Vec::with_capacity(2);
-        if due.once {
-            candidates.push((Cadence::Once, policy.once.as_ref()?.minutes()));
-        }
-        if due.repeat {
-            let repeat = policy.repeat.as_ref()?;
-            candidates.push((
-                Cadence::Repeat {
-                    interval_minutes: repeat.interval_minutes,
-                },
-                repeat.action.minutes(),
-            ));
-        }
-        let claim_dir = directory.to_owned();
-        let claim_lock = lock.to_owned();
-        let max_night_minutes = policy.max_added_minutes_per_night;
-        let attempt = match tokio::task::spawn_blocking(move || {
-            claims::claim(
-                &claim_dir,
-                &claim_lock,
-                night,
-                &candidates,
-                max_night_minutes,
-                Utc::now(),
-            )
-        })
-        .await
-        {
-            Ok(Ok(Some(attempt))) => attempt,
-            Ok(Ok(None)) => {
-                if crate::logging::debug_enabled() {
-                    eprintln!("punishments: due action skipped by claim budget or spacing");
+        let attempt = if due.once || due.repeat {
+            let mut candidates = Vec::with_capacity(2);
+            if due.once {
+                candidates.push((Cadence::Once, policy.once.as_ref()?.minutes()));
+            }
+            if due.repeat {
+                let repeat = policy.repeat.as_ref()?;
+                candidates.push((
+                    Cadence::Repeat {
+                        interval_minutes: repeat.interval_minutes,
+                    },
+                    repeat.action.minutes(),
+                ));
+            }
+            let claim_dir = directory.to_owned();
+            let claim_lock = lock.to_owned();
+            let max_night_minutes = policy.max_added_minutes_per_night;
+            match tokio::task::spawn_blocking(move || {
+                claims::claim(
+                    &claim_dir,
+                    &claim_lock,
+                    night,
+                    &candidates,
+                    max_night_minutes,
+                    Utc::now(),
+                )
+            })
+            .await
+            {
+                Ok(Ok(Some(attempt))) => Some(attempt),
+                Ok(Ok(None)) => {
+                    if crate::logging::debug_enabled() {
+                        eprintln!("punishments: due action skipped by claim budget or spacing");
+                    }
+                    None
                 }
-                return Some(());
+                _ => {
+                    eprintln!("bedtime punishment: could not durably reserve action; not sent");
+                    return None;
+                }
             }
-            _ => {
-                eprintln!("bedtime punishment: could not durably reserve action; not sent");
-                return None;
+        } else {
+            None
+        };
+        if need_violation_log {
+            let claim_dir = directory.to_owned();
+            let claim_lock = lock.to_owned();
+            let should_log = match tokio::task::spawn_blocking(move || {
+                claims::claim_violation(&claim_dir, &claim_lock, night)
+            })
+            .await
+            {
+                Ok(Ok(should_log)) => should_log,
+                _ => {
+                    eprintln!(
+                        "bedtime punishment: could not durably reserve violation log; not sent"
+                    );
+                    return None;
+                }
+            };
+            run.violation_logged = true;
+            if should_log {
+                let states = chaster.light_states.lock().await;
+                let dispatch_at = Instant::now();
+                if dispatch_at.duration_since(now) > TICK
+                    || schedule.night(Utc::now()).ok()? != Some(night)
+                    || !matches!(
+                        states.aggregate(lock, id, &policy.entities, credential, dispatch_at),
+                        Some((true, recheck_since)) if recheck_since <= now
+                    )
+                {
+                    if crate::logging::debug_enabled() {
+                        eprintln!("punishments: violation log skipped after recheck");
+                    }
+                    return None;
+                }
+                drop(states);
+                let url = session_url(chaster, id, &["logs", "custom"]).ok()?;
+                let result = chaster
+                    .client
+                    .post(url)
+                    .bearer_auth(developer)
+                    .json(&json!({
+                        "title": "bedtime violated",
+                        "description": "Light stayed on past bedtime grace period.",
+                        "role": "extension"
+                    }))
+                    .send()
+                    .await;
+                match result {
+                    Ok(response) if response.status() == StatusCode::CREATED => {
+                        if crate::logging::debug_enabled() {
+                            eprintln!("punishments: logged bedtime violated (201)");
+                        }
+                    }
+                    Ok(response) => {
+                        eprintln!(
+                            "bedtime punishment: violation log not confirmed (HTTP {})",
+                            response.status()
+                        );
+                    }
+                    Err(_) => {
+                        eprintln!("bedtime punishment: violation log request failed");
+                    }
+                }
             }
+        }
+        let Some(attempt) = attempt else {
+            return Some(());
         };
         let action = match attempt.cadence {
             Cadence::Once => {

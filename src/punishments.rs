@@ -13,6 +13,7 @@ pub(crate) struct Timing {
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct Due {
+    pub grace_elapsed: bool,
     pub once: bool,
     pub repeat: bool,
 }
@@ -60,6 +61,7 @@ impl TimingState {
             return Due::default();
         };
         Due {
+            grace_elapsed: true,
             once: timing.once_per_night && !once_claimed,
             repeat: timing.repeat_every.is_some_and(|interval| {
                 !interval.is_zero()
@@ -113,17 +115,23 @@ mod tests {
         assert_eq!(
             state.observe(mins(5), night, true, both(), false),
             Due {
+                grace_elapsed: true,
                 once: true,
                 repeat: false
             }
         );
         assert_eq!(
             state.observe(mins(14), night, true, both(), true),
-            Due::default()
+            Due {
+                grace_elapsed: true,
+                once: false,
+                repeat: false
+            }
         );
         assert_eq!(
             state.observe(mins(15), night, true, both(), true),
             Due {
+                grace_elapsed: true,
                 once: false,
                 repeat: true
             }
@@ -131,13 +139,21 @@ mod tests {
         state.claim_repeat(mins(15));
         assert_eq!(
             state.observe(mins(24), night, true, both(), true),
-            Due::default()
+            Due {
+                grace_elapsed: true,
+                once: false,
+                repeat: false
+            }
         );
         assert!(state.observe(mins(45), night, true, both(), true).repeat);
         state.claim_repeat(mins(45));
         assert_eq!(
             state.observe(mins(46), night, true, both(), true),
-            Due::default()
+            Due {
+                grace_elapsed: true,
+                once: false,
+                repeat: false
+            }
         );
     }
 
@@ -154,7 +170,11 @@ mod tests {
         );
         assert_eq!(
             state.observe(mins(12), night, true, both(), true),
-            Due::default()
+            Due {
+                grace_elapsed: true,
+                once: false,
+                repeat: false
+            }
         );
         assert!(state.observe(mins(22), night, true, both(), true).repeat);
     }
@@ -199,6 +219,7 @@ mod tests {
         assert_eq!(
             state.observe(mins(16), Some(date(11)), true, both(), false),
             Due {
+                grace_elapsed: true,
                 once: true,
                 repeat: false
             }

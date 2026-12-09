@@ -131,6 +131,26 @@ impl Ledger {
     }
 }
 
+pub(crate) fn claim_violation(directory: &Path, lock: &str, night: NaiveDate) -> io::Result<bool> {
+    if !crate::lights::safe_id(lock) {
+        return Err(invalid());
+    }
+    let dir = File::open(directory)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    let path = directory.join(format!("violation-v1_{night}_{lock}"));
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => {
+            file.sync_all()?;
+            dir.sync_all()?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Reserve just one due action, in caller-provided priority order. The newest reservation
 /// controls spacing even if the policy changes cadence, interval, or local bedtime date.
 pub(crate) fn claim(

@@ -25,7 +25,6 @@ const STATE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 enum Observed {
     Off,
     On,
-    Uncertain,
     Unknown,
 }
 
@@ -49,8 +48,7 @@ impl LightStates {
         self.0
             .iter()
             .filter(|(_, (state, seen, _, _))| {
-                matches!(state, Observed::On | Observed::Uncertain)
-                    && now.saturating_duration_since(*seen) < STATE_TTL
+                *state == Observed::On && now.saturating_duration_since(*seen) < STATE_TTL
             })
             .map(|((lock, session, _), _)| (lock.clone(), session.clone()))
             .collect()
@@ -77,7 +75,7 @@ impl LightStates {
                     continue;
                 }
                 match state {
-                    Observed::On | Observed::Uncertain => {
+                    Observed::On => {
                         on = true;
                         earliest_on =
                             Some(earliest_on.map_or(*since, |old: Instant| old.min(*since)));
@@ -101,7 +99,7 @@ impl LightStates {
         for entity in entities {
             let (state, seen, since, encrypted) =
                 self.0.get(&(lock.into(), session.into(), entity.clone()))?;
-            if matches!(state, Observed::Uncertain | Observed::Unknown)
+            if *state == Observed::Unknown
                 || *encrypted != credential
                 || now.saturating_duration_since(*seen) >= STATE_TTL
             {
@@ -346,31 +344,14 @@ pub(crate) async fn event(
     let session = &_session;
     let now = Instant::now();
     let credential = crate::crypto::plain_fingerprint(&event.secret);
-    states.0.retain(|_, (state, touched, _, _)| {
-        *state == Observed::Uncertain || now.duration_since(*touched) < STATE_TTL
-    });
+    states
+        .0
+        .retain(|_, (_, touched, _, _)| now.duration_since(*touched) < STATE_TTL);
     let key = (event.lock_id, id.clone(), event.entity_id);
     if !states.0.contains_key(&key) && states.0.len() >= MAX_STATES {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let on = event.new_state == LightState::On;
-    if event.new_state == LightState::Unknown
-        && states
-            .0
-            .get(&key)
-            .is_some_and(|(state, _, _, _)| *state == Observed::Uncertain)
-    {
-        // Unknown is not proof of an off transition after an ambiguous history write.
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    if on
-        && states
-            .0
-            .get(&key)
-            .is_some_and(|(state, _, _, _)| *state == Observed::Uncertain)
-    {
-        return Err(StatusCode::CONFLICT);
-    }
     if on
         && !states
             .0
@@ -400,53 +381,6 @@ pub(crate) async fn event(
         if crate::logging::debug_enabled() {
             eprintln!("lights: evaluated on transition nighttime={nighttime}");
         }
-        if nighttime {
-            let url = session_url(&chaster, &id, &["logs", "custom"])?;
-            // Reserve before awaiting: cancellation during a write is also an uncertain outcome.
-            let previous = states
-                .0
-                .insert(key.clone(), (Observed::Uncertain, now, now, credential));
-            let response = chaster.client.post(url).bearer_auth(developer).json(&json!({"title":"bedtime violated", "description":"Light turned on during nighttime.", "role":"extension"})).send().await;
-            match response {
-                Ok(response) if response.status() == StatusCode::CREATED => {
-                    if crate::logging::debug_enabled() {
-                        eprintln!("lights: logged bedtime violated (201)");
-                    }
-                }
-                Ok(response)
-                    if response.status().is_client_error()
-                        && response.status() != StatusCode::REQUEST_TIMEOUT =>
-                {
-                    if crate::logging::debug_enabled() {
-                        eprintln!(
-                            "lights: bedtime violated log rejected ({})",
-                            response.status()
-                        );
-                    }
-                    if let Some(previous) = previous {
-                        states.0.insert(key, previous);
-                    } else {
-                        states.0.remove(&key);
-                    }
-                    return Err(StatusCode::BAD_GATEWAY);
-                }
-                Ok(response) => {
-                    if crate::logging::debug_enabled() {
-                        eprintln!(
-                            "lights: bedtime violated log failed ({})",
-                            response.status()
-                        );
-                    }
-                    return Err(StatusCode::BAD_GATEWAY);
-                }
-                Err(_) => {
-                    if crate::logging::debug_enabled() {
-                        eprintln!("lights: bedtime violated log request failed");
-                    }
-                    return Err(StatusCode::BAD_GATEWAY);
-                }
-            }
-        }
     }
     let observed = match event.new_state {
         LightState::On => Observed::On,
@@ -457,7 +391,6 @@ pub(crate) async fn event(
         Observed::On => "on",
         Observed::Off => "off",
         Observed::Unknown => "unknown",
-        Observed::Uncertain => "uncertain",
     };
     let prior = states.0.get(&key).map(|(state, _, _, _)| *state);
     let since = states

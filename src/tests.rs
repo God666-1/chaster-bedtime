@@ -464,9 +464,7 @@ mod home_assistant {
         assert_eq!(body["role"], "extension");
         let mut data = mock.0.lock().unwrap();
         data.logs.push((id.clone(), body.clone()));
-        if body
-            == json!({"title":"bedtime violated","description":"Light turned on during nighttime.","role":"extension"})
-        {
+        if body["title"] == "bedtime violated" {
             return data.log_status;
         }
         record_write(&mut data, &id, body).unwrap_or(data.log_status)
@@ -753,16 +751,15 @@ mod home_assistant {
 
     #[tokio::test]
     async fn events_fetch_fresh_config_and_isolate_locks_and_entities() {
-        let (app, mock, server) = setup().await;
+        let (chaster, mock, server) = setup_chaster().await;
+        let app = app(chaster.clone());
+        let fp = crypto::plain_fingerprint(SECRET);
+        let now = std::time::Instant::now();
         assert_eq!(
             event(&app, "one", "light.bedroom", "on", OTHER_SECRET).await,
             StatusCode::UNAUTHORIZED
         );
         assert!(mock.0.lock().unwrap().logs.is_empty());
-        assert_eq!(
-            event(&app, "one", "light.bedroom", "on", SECRET).await,
-            StatusCode::NO_CONTENT
-        );
         assert_eq!(
             event(&app, "one", "light.bedroom", "on", SECRET).await,
             StatusCode::NO_CONTENT
@@ -775,30 +772,50 @@ mod home_assistant {
             event(&app, "one", "light.other", "on", SECRET).await,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 3);
+        // Light transitions alone never write "bedtime violated" before the grace period.
+        assert!(mock.0.lock().unwrap().logs.is_empty());
+        {
+            let states = chaster.light_states.lock().await;
+            assert!(
+                states
+                    .aggregate("one", "one", &["light.bedroom".into()], fp, now)
+                    .is_some_and(|(on, _)| on)
+            );
+            assert!(
+                states
+                    .aggregate("two", "two", &["light.bedroom".into()], fp, now)
+                    .is_some_and(|(on, _)| on)
+            );
+        }
         assert_eq!(
             event(&app, "one", "light.bedroom", "off", SECRET).await,
             StatusCode::NO_CONTENT
         );
+        {
+            let states = chaster.light_states.lock().await;
+            assert!(
+                states
+                    .aggregate("one", "one", &["light.bedroom".into()], fp, now)
+                    .is_some_and(|(on, _)| !on)
+            );
+            assert!(
+                states
+                    .aggregate("one", "one", &["light.other".into()], fp, now)
+                    .is_some_and(|(on, _)| on)
+            );
+            assert!(
+                states
+                    .aggregate("two", "two", &["light.bedroom".into()], fp, now)
+                    .is_some_and(|(on, _)| on)
+            );
+        }
         mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = schedule(false);
         assert_eq!(
             event(&app, "one", "light.bedroom", "on", SECRET).await,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 3);
-        assert_eq!(
-            event(&app, "one", "light.bedroom", "off", SECRET).await,
-            StatusCode::NO_CONTENT
-        );
-        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = schedule(true);
-        assert_eq!(
-            event(&app, "one", "light.bedroom", "on", SECRET).await,
-            StatusCode::NO_CONTENT
-        );
-        let data = mock.0.lock().unwrap();
-        assert_eq!(data.logs.len(), 4);
-        assert_eq!(data.gets.len(), 17);
-        drop(data);
+        assert!(mock.0.lock().unwrap().logs.is_empty());
+        assert_eq!(mock.0.lock().unwrap().gets.len(), 11);
         server.abort();
     }
 
@@ -828,48 +845,98 @@ mod home_assistant {
     }
 
     #[tokio::test]
-    async fn failed_writes_retry_only_when_outcome_is_definite() {
-        let (app, mock, server) = setup().await;
-        mock.0.lock().unwrap().log_status = StatusCode::INTERNAL_SERVER_ERROR;
+    async fn bedtime_violated_log_waits_for_grace_period_and_does_not_repeat_within_violation() {
+        use crate::enforcement::Evaluator;
+        use std::time::{Duration, Instant};
+        let (chaster, mock, server) = setup_chaster().await;
+        let app = app(chaster.clone());
+        let directory = ClaimDir::new();
+        let policy = json!({
+            "enabled": true,
+            "entities": [],
+            "graceMinutes": 5,
+            "once": null,
+            "repeat": {"intervalMinutes": 5, "action": {"type": "freeze"}}
+        });
         assert_eq!(
-            event(&app, "one", "light.a", "on", SECRET).await,
-            StatusCode::BAD_GATEWAY
+            post_json(
+                &app,
+                "/api/configuration/save",
+                json!({"configurationToken":"token","schedule":schedule(true),"punishmentPolicy":policy})
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
         );
         assert_eq!(
             event(&app, "one", "light.a", "on", SECRET).await,
-            StatusCode::CONFLICT
+            StatusCode::NO_CONTENT
+        );
+        assert!(mock.0.lock().unwrap().logs.is_empty());
+
+        let mut evaluator = Evaluator::default();
+        let epoch = Instant::now() - Duration::from_secs(600);
+        // Starts grace at ~600s elapsed: not logged during grace (600s..900s).
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                .await
+                .is_some()
+        );
+        assert!(mock.0.lock().unwrap().logs.is_empty());
+        assert!(
+            evaluator
+                .evaluate(
+                    &chaster,
+                    "one",
+                    "one",
+                    epoch - Duration::from_secs(299),
+                    &directory.0
+                )
+                .await
+                .is_some()
+        );
+        assert!(mock.0.lock().unwrap().logs.is_empty());
+
+        // Grace (5m = 300s) expires while repeat (5m + 5m = 600s) is not yet due: logs "bedtime violated" once.
+        assert!(
+            evaluator
+                .evaluate(
+                    &chaster,
+                    "one",
+                    "one",
+                    epoch - Duration::from_secs(300),
+                    &directory.0
+                )
+                .await
+                .is_some()
         );
         assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
-        mock.0.lock().unwrap().log_status = StatusCode::BAD_REQUEST;
         assert_eq!(
-            event(&app, "one", "light.b", "on", SECRET).await,
-            StatusCode::BAD_GATEWAY
+            mock.0.lock().unwrap().logs[0].1["title"],
+            "bedtime violated"
         );
+        assert!(mock.0.lock().unwrap().actions.is_empty());
+
+        // Subsequent ticks during the same continuous violation do not duplicate "bedtime violated",
+        // and repeat punishment still fires at grace + interval.
+        assert!(
+            evaluator
+                .evaluate(
+                    &chaster,
+                    "one",
+                    "one",
+                    epoch - Duration::from_secs(600),
+                    &directory.0
+                )
+                .await
+                .is_some()
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
         assert_eq!(
-            event(&app, "one", "light.b", "on", SECRET).await,
-            StatusCode::BAD_GATEWAY
+            mock.0.lock().unwrap().actions,
+            vec![("one".into(), json!({"action":{"name":"freeze"}}))]
         );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 3);
-        mock.0.lock().unwrap().log_status = StatusCode::REQUEST_TIMEOUT;
-        assert_eq!(
-            event(&app, "one", "light.c", "on", SECRET).await,
-            StatusCode::BAD_GATEWAY
-        );
-        assert_eq!(
-            event(&app, "one", "light.c", "on", SECRET).await,
-            StatusCode::CONFLICT
-        );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 4);
-        mock.0.lock().unwrap().log_status = StatusCode::CREATED;
-        assert_eq!(
-            event(&app, "one", "light.c", "off", SECRET).await,
-            StatusCode::NO_CONTENT
-        );
-        assert_eq!(
-            event(&app, "one", "light.c", "on", SECRET).await,
-            StatusCode::NO_CONTENT
-        );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 5);
         server.abort();
     }
 
@@ -1144,7 +1211,7 @@ mod home_assistant {
             mock.0.lock().unwrap().actions[0].1,
             json!({"action":{"name":"add_time","params":300}})
         );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 2); // Prior on expired after TTL, so the re-on logged again.
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 1); // Only the post-grace violation log.
         server.abort();
     }
 
@@ -1207,7 +1274,7 @@ mod home_assistant {
             data.actions,
             vec![("one".into(), json!({"action":{"name":"freeze"}}))]
         );
-        assert_eq!(data.logs.len(), 1);
+        assert_eq!(data.logs.len(), 1); // Violation log written once on the first post-grace evaluation.
         server.abort();
     }
 
@@ -1359,7 +1426,7 @@ mod home_assistant {
             event(&app, "one", "light.a", "unknown", SECRET).await,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
+        assert!(mock.0.lock().unwrap().logs.is_empty());
         server.abort();
     }
 
