@@ -21,8 +21,15 @@ const MAX_PAGES: usize = 10;
 const MAX_STATES: usize = 4096;
 const STATE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
+#[derive(Clone, Copy, PartialEq)]
+enum Observed {
+    Off,
+    On,
+    Uncertain,
+}
+
 #[derive(Default)]
-pub(crate) struct LightStates(HashMap<(String, String, String), (bool, Instant)>);
+pub(crate) struct LightStates(HashMap<(String, String, String), (Observed, Instant)>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,14 +47,18 @@ enum LightState {
     Off,
 }
 
-fn safe_id(s: &str) -> bool {
+pub(crate) fn safe_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn session_url(chaster: &Chaster, id: &str, suffix: &[&str]) -> Result<reqwest::Url, StatusCode> {
+pub(crate) fn session_url(
+    chaster: &Chaster,
+    id: &str,
+    suffix: &[&str],
+) -> Result<reqwest::Url, StatusCode> {
     if !safe_id(id) {
         return Err(StatusCode::BAD_GATEWAY);
     }
@@ -123,6 +134,49 @@ async fn find_session(
     Err(StatusCode::SERVICE_UNAVAILABLE)
 }
 
+async fn authenticated_session(
+    chaster: &Chaster,
+    id: &str,
+    slug: &str,
+    developer: &str,
+    event: &Event,
+) -> Result<Value, StatusCode> {
+    let response = chaster
+        .client
+        .get(session_url(chaster, id, &[])?)
+        .bearer_auth(developer)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if response.status() != StatusCode::OK {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let response: Value = response.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let session = &response["session"];
+    if session["sessionId"].as_str() != Some(id)
+        || session["slug"].as_str() != Some(slug)
+        || session.pointer("/lock/_id").and_then(Value::as_str) != Some(&event.lock_id)
+        || session.pointer("/lock/status").and_then(Value::as_str) != Some("locked")
+    {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let key = chaster
+        .master_key
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let ciphertext = session
+        .pointer("/config/homeAssistantSecretEncrypted")
+        .and_then(Value::as_str)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let expected = crate::crypto::decrypt(key, id, ciphertext)
+        .filter(|s| valid_secret(s))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !bool::from(expected.as_bytes().ct_eq(event.secret.as_bytes())) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(session.clone())
+}
+
 pub(crate) async fn event(
     State(chaster): State<Chaster>,
     request: Result<Json<Event>, JsonRejection>,
@@ -143,55 +197,38 @@ pub(crate) async fn event(
         .extension_slug
         .as_deref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    // Reject concurrent requests instead of creating an unbounded queue while Chaster is slow.
+    let id = find_session(&chaster, slug, &event.lock_id, developer).await?;
+    authenticated_session(&chaster, &id, slug, developer, &event).await?;
+    // Only authenticated callers may occupy the serialized section.
     let mut states = chaster
         .light_states
         .try_lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let id = find_session(&chaster, slug, &event.lock_id, developer).await?;
-    let response = chaster
-        .client
-        .get(session_url(&chaster, &id, &[])?)
-        .bearer_auth(developer)
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if response.status() != StatusCode::OK {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-    let response: Value = response.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let session = &response["session"];
-    if session["sessionId"].as_str() != Some(id.as_str())
-        || session["slug"].as_str() != Some(slug)
-        || session.pointer("/lock/_id").and_then(Value::as_str) != Some(&event.lock_id)
-        || session.pointer("/lock/status").and_then(Value::as_str) != Some("locked")
-    {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let key = chaster
-        .master_key
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let ciphertext = session
-        .pointer("/config/homeAssistantSecretEncrypted")
-        .and_then(Value::as_str)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    let expected = crate::crypto::decrypt(key, ciphertext)
-        .filter(|s| valid_secret(s))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if !bool::from(expected.as_bytes().ct_eq(event.secret.as_bytes())) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    // Configuration, lock status, and token may have changed while waiting for serialization.
+    let session = authenticated_session(&chaster, &id, slug, developer, &event).await?;
     let now = Instant::now();
-    states
-        .0
-        .retain(|_, (_, touched)| now.duration_since(*touched) < STATE_TTL);
+    states.0.retain(|_, (state, touched)| {
+        *state == Observed::Uncertain || now.duration_since(*touched) < STATE_TTL
+    });
     let key = (event.lock_id, id.clone(), event.entity_id);
     if !states.0.contains_key(&key) && states.0.len() >= MAX_STATES {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let on = event.new_state == LightState::On;
-    if on && !states.0.get(&key).is_some_and(|(on, _)| *on) {
+    if on
+        && states
+            .0
+            .get(&key)
+            .is_some_and(|(state, _)| *state == Observed::Uncertain)
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    if on
+        && !states
+            .0
+            .get(&key)
+            .is_some_and(|(state, _)| *state == Observed::On)
+    {
         let schedule: Schedule = serde_json::from_value(
             session
                 .pointer("/config/bedtime")
@@ -205,7 +242,7 @@ pub(crate) async fn event(
         if nighttime {
             let url = session_url(&chaster, &id, &["logs", "custom"])?;
             // Reserve before awaiting: cancellation during a write is also an uncertain outcome.
-            let previous = states.0.insert(key.clone(), (true, now));
+            let previous = states.0.insert(key.clone(), (Observed::Uncertain, now));
             let response = chaster.client.post(url).bearer_auth(developer).json(&json!({"title":"bedtime violated", "description":"Light turned on during nighttime.", "role":"extension"})).send().await;
             match response {
                 Ok(response) if response.status() == StatusCode::CREATED => {}
@@ -224,6 +261,8 @@ pub(crate) async fn event(
             }
         }
     }
-    states.0.insert(key, (on, now));
+    states
+        .0
+        .insert(key, (if on { Observed::On } else { Observed::Off }, now));
     Ok(StatusCode::NO_CONTENT)
 }

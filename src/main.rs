@@ -34,17 +34,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if developer_token.is_none() {
         eprintln!("Preview mode: CHASTER_DEVELOPER_TOKEN is not set");
     }
+    let slug = env::var("CHASTER_EXTENSION_SLUG").ok().filter(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    let master_key = env::var("CHASTER_BEDTIME_MASTER_KEY")
+        .ok()
+        .and_then(|v| crypto::parse_key(&v));
+    if slug.is_none() || master_key.is_none() {
+        if developer_token.is_some() {
+            return Err("CHASTER_EXTENSION_SLUG and a valid 64-character lowercase hex CHASTER_BEDTIME_MASTER_KEY are required".into());
+        }
+        eprintln!(
+            "Preview mode: extension slug or master key missing/malformed; configuration and lights are not ready"
+        );
+    }
     let chaster = Chaster {
         client: chaster_client()?,
         sessions_url: Url::parse("https://api.chaster.app/api/extensions/auth/sessions/")?,
         configurations_url: Url::parse("https://api.chaster.app/api/extensions/configurations/")?,
         extension_sessions_url: Url::parse("https://api.chaster.app/api/extensions/sessions/")?,
-        extension_slug: env::var("CHASTER_EXTENSION_SLUG")
-            .ok()
-            .filter(|s| !s.is_empty() && s.len() <= 128),
-        master_key: env::var("CHASTER_BEDTIME_MASTER_KEY")
-            .ok()
-            .and_then(|v| crypto::parse_key(&v)),
+        extension_slug: slug,
+        master_key,
         light_states: Default::default(),
         developer_token,
     };

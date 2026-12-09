@@ -27,22 +27,22 @@ fn key(key: &[u8; 32]) -> Option<aead::LessSafeKey> {
         aead::UnboundKey::new(&aead::CHACHA20_POLY1305, key).ok()?,
     ))
 }
-pub(crate) fn encrypt(key_bytes: &[u8; 32], plaintext: &str) -> Option<String> {
+pub(crate) fn encrypt(key_bytes: &[u8; 32], session_id: &str, plaintext: &str) -> Option<String> {
     let mut nonce = [0u8; 12];
     SystemRandom::new().fill(&mut nonce).ok()?;
     let mut data = plaintext.as_bytes().to_vec();
     key(key_bytes)?
         .seal_in_place_append_tag(
             aead::Nonce::assume_unique_for_key(nonce),
-            aead::Aad::from(b"chaster-bedtime-secret-v1"),
+            aead::Aad::from(format!("chaster-bedtime-secret-v2:{session_id}")),
             &mut data,
         )
         .ok()?;
-    Some(format!("v1:{}:{}", encode(&nonce), encode(&data)))
+    Some(format!("v2:{}:{}", encode(&nonce), encode(&data)))
 }
-pub(crate) fn decrypt(key_bytes: &[u8; 32], ciphertext: &str) -> Option<String> {
+pub(crate) fn decrypt(key_bytes: &[u8; 32], session_id: &str, ciphertext: &str) -> Option<String> {
     let mut parts = ciphertext.split(':');
-    if parts.next()? != "v1" {
+    if parts.next()? != "v2" {
         return None;
     }
     let nonce: [u8; 12] = decode(parts.next()?)?.try_into().ok()?;
@@ -53,7 +53,7 @@ pub(crate) fn decrypt(key_bytes: &[u8; 32], ciphertext: &str) -> Option<String> 
     let plain = key(key_bytes)?
         .open_in_place(
             aead::Nonce::assume_unique_for_key(nonce),
-            aead::Aad::from(b"chaster-bedtime-secret-v1"),
+            aead::Aad::from(format!("chaster-bedtime-secret-v2:{session_id}")),
             &mut data,
         )
         .ok()?;

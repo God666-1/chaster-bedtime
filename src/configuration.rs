@@ -217,7 +217,12 @@ fn token_url(chaster: &Chaster, token: &str) -> Result<reqwest::Url, StatusCode>
     Ok(url)
 }
 
-async fn fetch_config(chaster: &Chaster, token: &str) -> Result<Value, StatusCode> {
+struct ConfigContext {
+    config: Value,
+    session_id: Option<String>,
+}
+
+async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, StatusCode> {
     let url = token_url(chaster, token)?;
     let developer = chaster
         .developer_token
@@ -237,7 +242,59 @@ async fn fetch_config(chaster: &Chaster, token: &str) -> Result<Value, StatusCod
                 .get("config")
                 .filter(|v| v.is_object())
                 .ok_or(StatusCode::BAD_GATEWAY)?;
-            Ok(config.clone())
+            let slug = chaster
+                .extension_slug
+                .as_deref()
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            if value["extensionSlug"].as_str() != Some(slug)
+                || !matches!(value["role"].as_str(), Some("wearer" | "keyholder"))
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            let user = value["user"]
+                .as_str()
+                .filter(|s| crate::lights::safe_id(s))
+                .ok_or(StatusCode::BAD_GATEWAY)?;
+            let session_id = match value.get("sessionId") {
+                Some(Value::Null) => None,
+                Some(Value::String(id)) if crate::lights::safe_id(id) => Some(id.clone()),
+                _ => return Err(StatusCode::BAD_GATEWAY),
+            };
+            if let Some(id) = &session_id {
+                if value["role"].as_str() != Some("keyholder") {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                let response = chaster
+                    .client
+                    .get(crate::lights::session_url(chaster, id, &[])?)
+                    .bearer_auth(developer)
+                    .send()
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                if response.status() != StatusCode::OK {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                let response: Value = response.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let session = &response["session"];
+                if session["sessionId"].as_str() != Some(id.as_str())
+                    || session["slug"].as_str() != Some(slug)
+                    || session.pointer("/lock/status").and_then(Value::as_str) != Some("locked")
+                    || !session
+                        .pointer("/lock/_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(crate::lights::safe_id)
+                    || session
+                        .pointer("/lock/keyholder/_id")
+                        .and_then(Value::as_str)
+                        != Some(user)
+                {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+            }
+            Ok(ConfigContext {
+                config: config.clone(),
+                session_id,
+            })
         }
         StatusCode::BAD_REQUEST
         | StatusCode::UNAUTHORIZED
@@ -252,7 +309,8 @@ pub(crate) async fn load(
     request: Result<Json<LoadRequest>, JsonRejection>,
 ) -> Result<Json<Value>, StatusCode> {
     let Json(request) = request.map_err(|e| e.status())?;
-    let config = fetch_config(&chaster, &request.configuration_token).await?;
+    let context = fetch_config(&chaster, &request.configuration_token).await?;
+    let config = &context.config;
     let schedule = config.get("bedtime").cloned().unwrap_or(Value::Null);
     if !schedule.is_null() {
         let parsed: Schedule =
@@ -261,18 +319,19 @@ pub(crate) async fn load(
             return Err(StatusCode::BAD_GATEWAY);
         }
     }
-    let secret = match config.get("homeAssistantSecretEncrypted") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) => {
+    let secret = match (
+        context.session_id.as_deref(),
+        config.get("homeAssistantSecretEncrypted"),
+    ) {
+        (None, _) => None,
+        (Some(_), None | Some(Value::Null)) => None,
+        (Some(id), Some(Value::String(value))) => {
             let key = chaster
                 .master_key
                 .as_ref()
                 .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-            Some(
-                crate::crypto::decrypt(key, value)
-                    .filter(|s| valid_secret(s))
-                    .ok_or(StatusCode::BAD_GATEWAY)?,
-            )
+            // Legacy and inherited ciphertext cannot authenticate for this session.
+            crate::crypto::decrypt(key, id, value).filter(|s| valid_secret(s))
         }
         _ => return Err(StatusCode::BAD_GATEWAY),
     };
@@ -287,7 +346,17 @@ pub(crate) async fn save(
     if !request.schedule.complete() || request.secret.as_deref().is_some_and(|s| !valid_secret(s)) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut config = fetch_config(&chaster, &request.configuration_token).await?;
+    let context = fetch_config(&chaster, &request.configuration_token).await?;
+    if request.secret.is_some() && context.session_id.is_none() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut config = context.config;
+    if context.session_id.is_none() {
+        config
+            .as_object_mut()
+            .ok_or(StatusCode::BAD_GATEWAY)?
+            .remove("homeAssistantSecretEncrypted");
+    }
     config
         .as_object_mut()
         .ok_or(StatusCode::BAD_GATEWAY)?
@@ -304,8 +373,12 @@ pub(crate) async fn save(
             .master_key
             .as_ref()
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let encrypted =
-            crate::crypto::encrypt(key, &secret).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let encrypted = crate::crypto::encrypt(
+            key,
+            context.session_id.as_deref().ok_or(StatusCode::FORBIDDEN)?,
+            &secret,
+        )
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         config
             .as_object_mut()
             .ok_or(StatusCode::BAD_GATEWAY)?
