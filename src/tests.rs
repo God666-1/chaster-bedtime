@@ -470,13 +470,13 @@ mod home_assistant {
                 let ciphertext = ciphertext.clone();
                 async move {
                     let role = if token == "wearer" { "wearer" } else { "keyholder" };
-                    let user = if token == "wrong-user" { "other" } else { "holder" };
+                    let user = if token == "wrong-user" { "other" } else if token == "wearer" { "wearer" } else { "holder" };
                     let id = if token == "pre" { Value::Null } else if token == "cross" { json!("two") } else { json!("one") };
                     Json(json!({"config":{"homeAssistantSecretEncrypted":ciphertext},"role":role,"user":user,"extensionSlug":"bedtime","sessionId":id}))
                 }
             }))
             .route("/sessions/{id}", get(|Path(id): Path<String>| async move {
-                Json(json!({"session":{"sessionId":id,"slug":"bedtime","lock":{"_id":id,"status":"locked","keyholder":{"_id":"holder"}}}}))
+                Json(json!({"session":{"sessionId":id,"slug":"bedtime","lock":{"_id":id,"status":"locked","user":{"_id":"wearer"},"keyholder":{"_id":"holder"}}}}))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -487,20 +487,30 @@ mod home_assistant {
         );
         chaster.extension_sessions_url = Url::parse(&format!("{base}/sessions/")).unwrap();
         let app = super::app(chaster);
-        for token in ["wearer", "wrong-user"] {
-            for path in ["/api/configuration/load", "/api/configuration/save"] {
-                let body = if path.ends_with("load") {
-                    json!({"configurationToken":token})
-                } else {
-                    json!({"configurationToken":token,"schedule":schedule(false),"secret":SECRET})
-                };
-                assert_eq!(
-                    post_json(&app, path, body).await.status(),
-                    StatusCode::FORBIDDEN,
-                    "{token} {path}"
-                );
-            }
-        }
+        let wearer = post_json(
+            &app,
+            "/api/configuration/load",
+            json!({"configurationToken":"wearer"}),
+        )
+        .await;
+        assert_eq!(wearer.status(), StatusCode::OK);
+        let wearer: Value =
+            serde_json::from_slice(&to_bytes(wearer.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(wearer["secret"], SECRET);
+        assert_eq!(wearer["canManageSecret"], true);
+
+        let other = post_json(
+            &app,
+            "/api/configuration/load",
+            json!({"configurationToken":"wrong-user"}),
+        )
+        .await;
+        assert_eq!(other.status(), StatusCode::OK);
+        let other: Value =
+            serde_json::from_slice(&to_bytes(other.into_body(), 4096).await.unwrap()).unwrap();
+        assert!(other["secret"].is_null());
+        assert_eq!(other["canManageSecret"], false);
+        assert_eq!(post_json(&app, "/api/configuration/save", json!({"configurationToken":"wrong-user","schedule":schedule(false),"secret":SECRET})).await.status(), StatusCode::FORBIDDEN);
         for token in ["pre", "cross"] {
             let response = post_json(
                 &app,

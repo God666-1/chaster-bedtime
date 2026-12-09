@@ -220,6 +220,7 @@ fn token_url(chaster: &Chaster, token: &str) -> Result<reqwest::Url, StatusCode>
 struct ConfigContext {
     config: Value,
     session_id: Option<String>,
+    can_manage_secret: bool,
 }
 
 async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, StatusCode> {
@@ -274,11 +275,8 @@ async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, S
                     return Err(StatusCode::BAD_GATEWAY);
                 }
             };
+            let mut can_manage_secret = false;
             if let Some(id) = &session_id {
-                if value["role"].as_str() != Some("keyholder") {
-                    eprintln!("configuration: running session is not being edited as keyholder");
-                    return Err(StatusCode::FORBIDDEN);
-                }
                 let response = chaster
                     .client
                     .get(crate::lights::session_url(chaster, id, &[])?)
@@ -302,31 +300,32 @@ async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, S
                         .pointer("/lock/_id")
                         .and_then(Value::as_str)
                         .is_some_and(crate::lights::safe_id)
-                    || session
-                        .pointer("/lock/keyholder/_id")
-                        .and_then(Value::as_str)
-                        != Some(user)
                 {
                     eprintln!(
-                        "configuration: session verification failed (id={}, slug={}, locked={}, lock_id={}, keyholder={})",
+                        "configuration: session verification failed (id={}, slug={}, locked={}, lock_id={})",
                         session["sessionId"].as_str() == Some(id.as_str()),
                         session["slug"].as_str() == Some(slug),
                         session.pointer("/lock/status").and_then(Value::as_str) == Some("locked"),
                         session
                             .pointer("/lock/_id")
                             .and_then(Value::as_str)
-                            .is_some_and(crate::lights::safe_id),
-                        session
-                            .pointer("/lock/keyholder/_id")
-                            .and_then(Value::as_str)
-                            == Some(user)
+                            .is_some_and(crate::lights::safe_id)
                     );
                     return Err(StatusCode::FORBIDDEN);
                 }
+                // A Chaster configuration token alone is not enough to disclose the secret.
+                // Match its actor context against the corresponding participant on the lock.
+                let actor = match value["role"].as_str() {
+                    Some("keyholder") => session.pointer("/lock/keyholder/_id"),
+                    Some("wearer") => session.pointer("/lock/user/_id"),
+                    _ => None,
+                };
+                can_manage_secret = actor.and_then(Value::as_str) == Some(user);
             }
             Ok(ConfigContext {
                 config: config.clone(),
                 session_id,
+                can_manage_secret,
             })
         }
         StatusCode::BAD_REQUEST
@@ -362,12 +361,13 @@ pub(crate) async fn load(
         }
     }
     let secret = match (
+        context.can_manage_secret,
         context.session_id.as_deref(),
         config.get("homeAssistantSecretEncrypted"),
     ) {
-        (None, _) => None,
-        (Some(_), None | Some(Value::Null)) => None,
-        (Some(id), Some(Value::String(value))) => {
+        (false, _, _) | (_, None, _) => None,
+        (_, Some(_), None | Some(Value::Null)) => None,
+        (true, Some(id), Some(Value::String(value))) => {
             let key = chaster
                 .master_key
                 .as_ref()
@@ -378,7 +378,7 @@ pub(crate) async fn load(
         _ => return Err(StatusCode::BAD_GATEWAY),
     };
     Ok(Json(
-        json!({ "schedule": schedule, "secret": secret, "canManageSecret": context.session_id.is_some() }),
+        json!({ "schedule": schedule, "secret": secret, "canManageSecret": context.can_manage_secret }),
     ))
 }
 
@@ -391,7 +391,7 @@ pub(crate) async fn save(
         return Err(StatusCode::BAD_REQUEST);
     }
     let context = fetch_config(&chaster, &request.configuration_token).await?;
-    if request.secret.is_some() && context.session_id.is_none() {
+    if request.secret.is_some() && !context.can_manage_secret {
         return Err(StatusCode::FORBIDDEN);
     }
     let mut config = context.config;
