@@ -189,9 +189,19 @@ async fn active_sessions(chaster: &Chaster, slug: &str, token: &str) -> Option<V
         if let Some(ref cursor) = cursor {
             body["paginationLastId"] = json!(cursor);
         }
-        let page: Page = chaster.client.post(url.clone()).bearer_auth(token)
+        let page: Page = chaster
+            .client
+            .post(url.clone())
+            .bearer_auth(token)
             .json(&body)
-            .send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
         if page.results.len() > PAGE_SIZE {
             return None;
         }

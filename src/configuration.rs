@@ -8,6 +8,11 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+type LocalNight = (
+    chrono::DateTime<chrono_tz::Tz>,
+    chrono::DateTime<chrono_tz::Tz>,
+);
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct LoadRequest {
@@ -106,13 +111,7 @@ impl Schedule {
         &self,
         tz: chrono_tz::Tz,
         day: NaiveDate,
-    ) -> Result<
-        Option<(
-            chrono::DateTime<chrono_tz::Tz>,
-            chrono::DateTime<chrono_tz::Tz>,
-        )>,
-        (),
-    > {
+    ) -> Result<Option<LocalNight>, ()> {
         use chrono::{NaiveTime, TimeZone};
         let (bed, wake) = self.resolved(day);
         let endpoint = |date: NaiveDate, time| {

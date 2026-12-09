@@ -74,6 +74,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::spawn(enforcement::run(chaster.clone(), directory));
         }
     }
+    if let Some(directory) = env::var_os("BEDTIME_ANNOUNCEMENT_DIR").filter(|path| !path.is_empty())
+    {
+        let directory = std::path::PathBuf::from(directory);
+        if !directory.is_dir() {
+            return Err("BEDTIME_ANNOUNCEMENT_DIR must be an existing directory".into());
+        }
+        if chaster.developer_token.is_some() {
+            tokio::spawn(announcements::run(chaster.clone(), directory));
+        }
+    }
     axum::serve(listener, app(chaster)).await?;
     Ok(())
 }
@@ -267,6 +277,7 @@ async fn session(
     }
 }
 
+mod announcements;
 mod claims;
 mod configuration;
 mod crypto;

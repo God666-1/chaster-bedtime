@@ -181,7 +181,7 @@ function createLogEditor(updateActions, canAddLog) {
     invalidField() {
       for (const { logFields: { title, description } } of rows.children) {
         for (const [input, limit] of [[title, 80], [description, 200]]) {
-          if (!input.value.trim() || input.value.length > limit || /[\u0000-\u001f\u007f-\u009f]/.test(input.value) || input.value.includes('%USER%')) return input;
+          if (!input.value.trim() || input.value.length > limit || /[\u0000-\u001f\u007f-\u009f[\]<>]/.test(input.value) || input.value.includes('%USER%')) return input;
         }
       }
     },
@@ -434,7 +434,7 @@ window.addEventListener('message', async e => {
     for (const actionEditor of Object.values(actionEditors)) {
       const input = actionEditor.invalidLog();
       if (input) {
-        finishSave('save_failed', 'Each custom history log needs a nonblank title (up to 80 characters) and description (up to 200 characters), without control characters or %USER%.');
+        finishSave('save_failed', 'Each custom history log needs a nonblank title (up to 80 characters) and description (up to 200 characters), without control characters, [, ], <, >, or %USER%.');
         input.focus();
         return;
       }

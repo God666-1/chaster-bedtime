@@ -595,7 +595,7 @@ test('notification failures are visible and do not leave saving stuck', async ()
 });
 
 test('custom logs load and save independently, preserve text, and enforce row and field limits', async () => {
-  const log = { title: ' <img> ', description: 'description & text ' };
+  const log = { title: ' title & text ', description: 'description & "text" ' };
   const action = { type: 'customLogs', logs: [log] };
   const env = setup({ canManagePunishments: true, punishmentPolicy: {
     enabled: true, entities: ['light.bedroom'], graceMinutes: 5,
@@ -681,7 +681,7 @@ test('custom log validation rejects unsafe placeholders, controls and overlong U
   await tick();
   const [, actions] = actionControls(env, 'once');
   const { title, description } = actions.children[0].actionFields.logs.editor.children[2].children[0].logFields;
-  for (const value of ['%USER%', 'a\nb', '😀'.repeat(41)]) {
+  for (const value of ['%USER%', 'a\nb', '[link](https://example.com)', '<tag>', '😀'.repeat(41)]) {
     title.value = value;
     await env.send();
     assert.equal(env.calls.length, 1);
