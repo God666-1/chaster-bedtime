@@ -19,6 +19,8 @@ pub(crate) struct LoadRequest {
 pub(crate) struct SaveRequest {
     configuration_token: String,
     schedule: Schedule,
+    #[serde(default)]
+    secret: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -138,6 +140,10 @@ impl Schedule {
     }
 }
 
+pub(crate) fn valid_secret(secret: &str) -> bool {
+    secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn pair_valid(bed: &Option<String>, wake: &Option<String>) -> bool {
     match (bed, wake) {
         (None, None) => true,
@@ -216,7 +222,12 @@ pub(crate) async fn load(
             return Err(StatusCode::BAD_GATEWAY);
         }
     }
-    Ok(Json(json!({ "schedule": schedule })))
+    let secret = match config.get("homeAssistantSecret") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if valid_secret(value) => Some(value),
+        _ => return Err(StatusCode::BAD_GATEWAY),
+    };
+    Ok(Json(json!({ "schedule": schedule, "secret": secret })))
 }
 
 pub(crate) async fn save(
@@ -224,7 +235,7 @@ pub(crate) async fn save(
     request: Result<Json<SaveRequest>, JsonRejection>,
 ) -> Result<StatusCode, StatusCode> {
     let Json(request) = request.map_err(|e| e.status())?;
-    if !request.schedule.complete() {
+    if !request.schedule.complete() || request.secret.as_deref().is_some_and(|s| !valid_secret(s)) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut config = fetch_config(&chaster, &request.configuration_token).await?;
@@ -235,6 +246,10 @@ pub(crate) async fn save(
             "bedtime".into(),
             serde_json::to_value(request.schedule).map_err(|_| StatusCode::BAD_REQUEST)?,
         );
+    if let Some(secret) = request.secret {
+        config.as_object_mut().ok_or(StatusCode::BAD_GATEWAY)?
+            .insert("homeAssistantSecret".into(), Value::String(secret));
+    }
     let url = token_url(&chaster, &request.configuration_token)?;
     let developer = chaster
         .developer_token

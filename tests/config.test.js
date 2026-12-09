@@ -23,7 +23,7 @@ function setup({ schedule = null, zone = 'Europe/Berlin', referrer = 'https://ch
       remove() {},
     };
   }
-  for (const id of ['status', 'schedule', 'weekdays', 'overrides', 'add', 'timezone']) elements[id] = element();
+  for (const id of ['status', 'schedule', 'weekdays', 'overrides', 'add', 'timezone', 'secret', 'generate-secret']) elements[id] = element();
   const messages = [];
   const calls = [];
   const timers = new Map();

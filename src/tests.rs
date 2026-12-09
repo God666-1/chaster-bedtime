@@ -158,7 +158,7 @@ async fn configuration_roundtrip_uses_wrapped_body_and_hides_context() {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         to_bytes(response.into_body(), 1024).await.unwrap(),
-        r#"{"schedule":null}"#
+        r#"{"schedule":null,"secret":null}"#
     );
     let schedule = serde_json::json!({"timezone":"Europe/Berlin","weekdays":["22:00",null,null,null,null,null,null],"wakeups":["07:00",null,null,null,null,null,null],"overrides":[{"date":"2026-12-09","time":null},{"date":"2026-12-10","time":"23:15","wakeup":"07:00"}]});
     let body = serde_json::json!({"configurationToken":"abc","schedule":schedule});

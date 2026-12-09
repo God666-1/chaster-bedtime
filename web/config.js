@@ -33,6 +33,11 @@ function addOverride(entry = {}) {
   row.append(date, time, wakeup, remove); overrides.append(row);
 }
 document.querySelector('#add').addEventListener('click', () => addOverride());
+document.querySelector('#generate-secret').addEventListener('click', () => {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  document.querySelector('#secret').value = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+});
 form.addEventListener('submit', e => e.preventDefault());
 let token, parentOrigin, ready = false, saving = false, saveUncertain = false;
 function send(event, payload) {
@@ -47,13 +52,13 @@ function finishSave(event, text) {
   status.textContent = text;
   if (!send(event)) status.textContent += ' Could not notify Chaster; reopen this page to check the schedule.';
 }
-async function saveSchedule(schedule) {
+async function saveSchedule(schedule, secret) {
   const controller = new AbortController();
   let timer;
   try {
     // The server can make two upstream requests, each with a five-second timeout.
     return await Promise.race([
-      fetch('/api/configuration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token, schedule }), signal: controller.signal }),
+      fetch('/api/configuration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token, schedule, ...(secret ? { secret } : {}) }), signal: controller.signal }),
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
@@ -75,7 +80,8 @@ async function init() {
     history.replaceState(null, '', location.pathname);
     const response = await fetch('/api/configuration/load', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token }) });
     if (!response.ok) throw new Error();
-    const { schedule } = await response.json();
+    const { schedule, secret } = await response.json();
+    document.querySelector('#secret').value = secret || '';
     if (schedule) {
       document.querySelector('#timezone').value = schedule.timezone;
       dayInputs.forEach(({ input, wakeup }, i) => { input.value = schedule.weekdays[i] || ''; wakeup.value = schedule.wakeups?.[i] || ''; });
@@ -121,7 +127,7 @@ window.addEventListener('message', async e => {
       wakeups: dayInputs.map(({ wakeup }) => wakeup.value || null),
       overrides: Array.from(overrides.children, row => ({ date: row.children[0].value, time: row.children[1].value || null, wakeup: row.children[2].value || null })),
     };
-    const response = await saveSchedule(schedule);
+    const response = await saveSchedule(schedule, document.querySelector('#secret').value);
     if (response.ok) {
       finishSave('save_success', 'Saved.');
     } else if (response.status === 400 || response.status === 413 || response.status === 422) {
