@@ -17,6 +17,10 @@ struct Chaster {
     sessions_url: Url,
     configurations_url: Url,
     developer_token: Option<String>,
+    extension_sessions_url: Url,
+    extension_slug: Option<String>,
+    master_key: Option<[u8; 32]>,
+    light_states: std::sync::Arc<tokio::sync::Mutex<lights::LightStates>>,
 }
 
 #[tokio::main]
@@ -34,6 +38,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client: chaster_client()?,
         sessions_url: Url::parse("https://api.chaster.app/api/extensions/auth/sessions/")?,
         configurations_url: Url::parse("https://api.chaster.app/api/extensions/configurations/")?,
+        extension_sessions_url: Url::parse("https://api.chaster.app/api/extensions/sessions/")?,
+        extension_slug: env::var("CHASTER_EXTENSION_SLUG")
+            .ok()
+            .filter(|s| !s.is_empty() && s.len() <= 128),
+        master_key: env::var("CHASTER_BEDTIME_MASTER_KEY")
+            .ok()
+            .and_then(|v| crypto::parse_key(&v)),
+        light_states: Default::default(),
         developer_token,
     };
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
@@ -67,6 +79,10 @@ fn app(chaster: Chaster) -> Router {
         .route("/app.js", get(app_script))
         .route("/style.css", get(stylesheet))
         .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/api/lights",
+            post(lights::event).layer(middleware::map_response(no_store)),
+        )
         .route(
             "/api/session",
             post(session).layer(middleware::map_response(no_store)),
@@ -219,6 +235,8 @@ async fn session(
 }
 
 mod configuration;
+mod crypto;
+mod lights;
 
 #[cfg(test)]
 mod tests;

@@ -87,15 +87,24 @@ impl Schedule {
 
     // Legacy schedules remain readable, but cannot be saved or evaluated until migrated.
     pub(crate) fn complete(&self) -> bool {
-        self.valid() && self.wakeups.as_ref().is_some_and(|wakeups| {
-            self.weekdays.iter().zip(wakeups).all(|(bed, wake)| pair_valid(bed, wake))
-                && self.overrides.iter().all(|entry| pair_valid(&entry.time, &entry.wakeup))
-        })
+        self.valid()
+            && self.wakeups.as_ref().is_some_and(|wakeups| {
+                self.weekdays
+                    .iter()
+                    .zip(wakeups)
+                    .all(|(bed, wake)| pair_valid(bed, wake))
+                    && self
+                        .overrides
+                        .iter()
+                        .all(|entry| pair_valid(&entry.time, &entry.wakeup))
+            })
     }
 
     pub(crate) fn nighttime(&self, now: chrono::DateTime<chrono::Utc>) -> Result<bool, ()> {
         use chrono::{Datelike, TimeZone};
-        if !self.complete() { return Err(()); }
+        if !self.complete() {
+            return Err(());
+        }
         let tz: chrono_tz::Tz = self.timezone.parse().map_err(|_| ())?;
         let date = now.with_timezone(&tz).date_naive();
         let yesterday = date.pred_opt().ok_or(())?;
@@ -103,21 +112,45 @@ impl Schedule {
         for day in [yesterday, date] {
             let day_string = day.format("%Y-%m-%d").to_string();
             let index = day.weekday().num_days_from_monday() as usize;
-            let (bed, wake) = self.overrides.iter().find(|entry| entry.date == day_string)
+            let (bed, wake) = self
+                .overrides
+                .iter()
+                .find(|entry| entry.date == day_string)
                 .map(|entry| (&entry.time, &entry.wakeup))
-                .unwrap_or((&self.weekdays[index], &self.wakeups.as_ref().ok_or(())?[index]));
+                .unwrap_or((
+                    &self.weekdays[index],
+                    &self.wakeups.as_ref().ok_or(())?[index],
+                ));
             if let (Some(bed), Some(wake)) = (bed, wake) {
                 let bed = chrono::NaiveTime::parse_from_str(bed, "%H:%M").map_err(|_| ())?;
                 let wake = chrono::NaiveTime::parse_from_str(wake, "%H:%M").map_err(|_| ())?;
-                let end_day = if wake < bed { day.succ_opt().ok_or(())? } else { day };
-                let start = tz.from_local_datetime(&day.and_time(bed)).single().ok_or(())?.with_timezone(&chrono::Utc);
-                let end = tz.from_local_datetime(&end_day.and_time(wake)).single().ok_or(())?.with_timezone(&chrono::Utc);
-                if end <= start { return Err(()); }
+                let end_day = if wake < bed {
+                    day.succ_opt().ok_or(())?
+                } else {
+                    day
+                };
+                let start = tz
+                    .from_local_datetime(&day.and_time(bed))
+                    .single()
+                    .ok_or(())?
+                    .with_timezone(&chrono::Utc);
+                let end = tz
+                    .from_local_datetime(&end_day.and_time(wake))
+                    .single()
+                    .ok_or(())?
+                    .with_timezone(&chrono::Utc);
+                if end <= start {
+                    return Err(());
+                }
                 intervals.push((start, end));
             }
         }
-        if intervals.len() == 2 && intervals[0].1 > intervals[1].0 { return Err(()); }
-        Ok(intervals.iter().any(|(start, end)| *start <= now && now < *end))
+        if intervals.len() == 2 && intervals[0].1 > intervals[1].0 {
+            return Err(());
+        }
+        Ok(intervals
+            .iter()
+            .any(|(start, end)| *start <= now && now < *end))
     }
 
     pub(crate) fn valid(&self) -> bool {
@@ -126,7 +159,10 @@ impl Schedule {
                 .weekdays
                 .iter()
                 .all(|v| v.as_deref().is_none_or(valid_time))
-            && self.wakeups.as_ref().is_none_or(|times| times.iter().all(|v| v.as_deref().is_none_or(valid_time)))
+            && self
+                .wakeups
+                .as_ref()
+                .is_none_or(|times| times.iter().all(|v| v.as_deref().is_none_or(valid_time)))
             && self.overrides.len() <= 50
             && self.overrides.iter().enumerate().all(|(i, entry)| {
                 entry.date.len() == 10
@@ -141,7 +177,10 @@ impl Schedule {
 }
 
 pub(crate) fn valid_secret(secret: &str) -> bool {
-    secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    secret.len() == 64
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn pair_valid(bed: &Option<String>, wake: &Option<String>) -> bool {
@@ -222,9 +261,19 @@ pub(crate) async fn load(
             return Err(StatusCode::BAD_GATEWAY);
         }
     }
-    let secret = match config.get("homeAssistantSecret") {
+    let secret = match config.get("homeAssistantSecretEncrypted") {
         None | Some(Value::Null) => None,
-        Some(Value::String(value)) if valid_secret(value) => Some(value),
+        Some(Value::String(value)) => {
+            let key = chaster
+                .master_key
+                .as_ref()
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            Some(
+                crate::crypto::decrypt(key, value)
+                    .filter(|s| valid_secret(s))
+                    .ok_or(StatusCode::BAD_GATEWAY)?,
+            )
+        }
         _ => return Err(StatusCode::BAD_GATEWAY),
     };
     Ok(Json(json!({ "schedule": schedule, "secret": secret })))
@@ -246,9 +295,24 @@ pub(crate) async fn save(
             "bedtime".into(),
             serde_json::to_value(request.schedule).map_err(|_| StatusCode::BAD_REQUEST)?,
         );
+    config
+        .as_object_mut()
+        .ok_or(StatusCode::BAD_GATEWAY)?
+        .remove("homeAssistantSecret");
     if let Some(secret) = request.secret {
-        config.as_object_mut().ok_or(StatusCode::BAD_GATEWAY)?
-            .insert("homeAssistantSecret".into(), Value::String(secret));
+        let key = chaster
+            .master_key
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let encrypted =
+            crate::crypto::encrypt(key, &secret).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        config
+            .as_object_mut()
+            .ok_or(StatusCode::BAD_GATEWAY)?
+            .insert(
+                "homeAssistantSecretEncrypted".into(),
+                Value::String(encrypted),
+            );
     }
     let url = token_url(&chaster, &request.configuration_token)?;
     let developer = chaster
@@ -303,7 +367,9 @@ mod tests {
         assert!(legacy.valid());
         assert!(legacy.nighttime(at("2026-01-05T23:00:00Z")).is_err());
         let dst: Schedule = serde_json::from_value(json!({"timezone":"Europe/Berlin","weekdays":[null,null,null,null,null,null,"02:30"],"wakeups":[null,null,null,null,null,null,"07:00"],"overrides":[]})).unwrap();
-        for date in ["2026-03-29T12:00:00Z", "2026-10-25T12:00:00Z"] { assert!(dst.nighttime(at(date)).is_err()); }
+        for date in ["2026-03-29T12:00:00Z", "2026-10-25T12:00:00Z"] {
+            assert!(dst.nighttime(at(date)).is_err());
+        }
     }
 
     #[test]

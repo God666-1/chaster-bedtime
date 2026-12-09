@@ -140,14 +140,16 @@ dependencies = [
 
 [[package]]
 name = "chaster-bedtime"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "axum",
  "chrono",
  "chrono-tz",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "tower",
 ]

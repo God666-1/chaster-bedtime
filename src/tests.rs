@@ -21,6 +21,10 @@ fn state(sessions_url: Url, developer_token: Option<String>) -> Chaster {
     Chaster {
         client: chaster_client().unwrap(),
         configurations_url: sessions_url.clone(),
+        extension_sessions_url: sessions_url.clone(),
+        extension_slug: Some("bedtime".into()),
+        master_key: Some([7; 32]),
+        light_states: Default::default(),
         sessions_url,
         developer_token,
     }
