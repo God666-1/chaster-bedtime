@@ -224,7 +224,7 @@ pub(crate) async fn save(
     request: Result<Json<SaveRequest>, JsonRejection>,
 ) -> Result<StatusCode, StatusCode> {
     let Json(request) = request.map_err(|e| e.status())?;
-    if !request.schedule.valid() {
+    if !request.schedule.complete() {
         return Err(StatusCode::BAD_REQUEST);
     }
     let mut config = fetch_config(&chaster, &request.configuration_token).await?;

@@ -16,10 +16,10 @@
         <input id="timezone" required placeholder="Europe/Berlin" autocomplete="off" aria-describedby="timezone-help">
       </label>
       <p id="timezone-help">For a new schedule, your browser's time zone is suggested when available. It may not be the wearer's time zone; check and change it if needed.</p>
-      <p>Leave a day empty to disable bedtime on that weekday. Times are local to the selected time zone.</p>
+      <p>Enter both bedtime and wake-up, or leave both empty to disable a night. Times are local to the selected time zone. Existing schedules need a wake-up for every enabled night before saving.</p>
       <div id="weekdays"></div>
       <h2>One-night overrides</h2>
-      <p>Each date replaces that day's weekly bedtime. Leave its time empty to disable bedtime for that date.</p>
+      <p>Each date replaces the night starting on that date. Leave both times empty to disable it.</p>
       <div id="overrides"></div>
       <button type="button" id="add">Add date</button>
       <p>Use Chaster's Save button to save these settings.</p>

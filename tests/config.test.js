@@ -36,7 +36,7 @@ function setup({ schedule = null, zone = 'Europe/Berlin', referrer = 'https://ch
   } };
   const window = { parent, addEventListener(type, callback) { if (type === 'message') listener = callback; } };
   const context = {
-    document: { referrer, querySelector: selector => elements[selector.slice(1)], createElement: element },
+    document: { referrer, querySelector: selector => elements[selector.slice(1)], createElement: element, createTextNode: text => ({ textContent: text }) },
     window, location: { hash: '#' + encodeURIComponent(JSON.stringify({ partnerConfigurationToken: 'test-token' })), pathname: '/config' },
     history: { replaceState() {} }, URL, AbortController,
     Intl: { DateTimeFormat: () => ({ resolvedOptions: () => { if (zone instanceof Error) throw zone; return { timeZone: zone }; } }) },

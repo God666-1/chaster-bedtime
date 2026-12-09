@@ -7,9 +7,12 @@ const dayInputs = days.map(day => {
   label.textContent = `${day} `;
   const input = document.createElement('input');
   input.type = 'time';
-  label.append(input);
+  const wakeup = document.createElement('input');
+  wakeup.type = 'time';
+  wakeup.setAttribute('aria-label', `${day} wake-up`);
+  label.append(input, document.createTextNode(' Wake-up '), wakeup);
   document.querySelector('#weekdays').append(label, document.createElement('br'));
-  return input;
+  return { input, wakeup };
 });
 const overrides = document.querySelector('#overrides');
 function addOverride(entry = {}) {
@@ -21,10 +24,13 @@ function addOverride(entry = {}) {
   const time = document.createElement('input');
   time.type = 'time'; time.value = entry.time || '';
   time.setAttribute('aria-label', 'Override time (empty means disabled)');
+  const wakeup = document.createElement('input');
+  wakeup.type = 'time'; wakeup.value = entry.wakeup || '';
+  wakeup.setAttribute('aria-label', 'Override wake-up');
   const remove = document.createElement('button');
   remove.type = 'button'; remove.textContent = 'Remove';
   remove.addEventListener('click', () => row.remove());
-  row.append(date, time, remove); overrides.append(row);
+  row.append(date, time, wakeup, remove); overrides.append(row);
 }
 document.querySelector('#add').addEventListener('click', () => addOverride());
 form.addEventListener('submit', e => e.preventDefault());
@@ -72,7 +78,7 @@ async function init() {
     const { schedule } = await response.json();
     if (schedule) {
       document.querySelector('#timezone').value = schedule.timezone;
-      dayInputs.forEach((input, i) => { input.value = schedule.weekdays[i] || ''; });
+      dayInputs.forEach(({ input, wakeup }, i) => { input.value = schedule.weekdays[i] || ''; wakeup.value = schedule.wakeups?.[i] || ''; });
       schedule.overrides.forEach(addOverride);
     } else {
       try {
@@ -111,8 +117,9 @@ window.addEventListener('message', async e => {
     }
     const schedule = {
       timezone: document.querySelector('#timezone').value.trim(),
-      weekdays: dayInputs.map(input => input.value || null),
-      overrides: Array.from(overrides.children, row => ({ date: row.children[0].value, time: row.children[1].value || null })),
+      weekdays: dayInputs.map(({ input }) => input.value || null),
+      wakeups: dayInputs.map(({ wakeup }) => wakeup.value || null),
+      overrides: Array.from(overrides.children, row => ({ date: row.children[0].value, time: row.children[1].value || null, wakeup: row.children[2].value || null })),
     };
     const response = await saveSchedule(schedule);
     if (response.ok) {
