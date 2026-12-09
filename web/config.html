@@ -13,8 +13,9 @@
     <p id="status" role="status">Loading configuration…</p>
     <form id="schedule" hidden>
       <label>Time zone (IANA, for example Europe/Berlin)
-        <input id="timezone" required placeholder="Europe/Berlin" autocomplete="off">
+        <input id="timezone" required placeholder="Europe/Berlin" autocomplete="off" aria-describedby="timezone-help">
       </label>
+      <p id="timezone-help">For a new schedule, your browser's time zone is suggested when available. It may not be the wearer's time zone; check and change it if needed.</p>
       <p>Leave a day empty to disable bedtime on that weekday. Times are local to the selected time zone.</p>
       <div id="weekdays"></div>
       <h2>One-night overrides</h2>

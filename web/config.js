@@ -27,9 +27,37 @@ function addOverride(entry = {}) {
   row.append(date, time, remove); overrides.append(row);
 }
 document.querySelector('#add').addEventListener('click', () => addOverride());
-let token, parentOrigin, ready = false, saving = false;
+form.addEventListener('submit', e => e.preventDefault());
+let token, parentOrigin, ready = false, saving = false, saveUncertain = false;
 function send(event, payload) {
-  window.parent.postMessage(JSON.stringify({ type: 'partner_configuration', event, ...(payload ? { payload } : {}) }), parentOrigin);
+  try {
+    window.parent.postMessage(JSON.stringify({ type: 'partner_configuration', event, ...(payload ? { payload } : {}) }), parentOrigin);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function finishSave(event, text) {
+  status.textContent = text;
+  if (!send(event)) status.textContent += ' Could not notify Chaster; reopen this page to check the schedule.';
+}
+async function saveSchedule(schedule) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    // The server can make two upstream requests, each with a five-second timeout.
+    return await Promise.race([
+      fetch('/api/configuration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token, schedule }), signal: controller.signal }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('timeout'));
+        }, 15000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 async function init() {
   try {
@@ -46,9 +74,17 @@ async function init() {
       document.querySelector('#timezone').value = schedule.timezone;
       dayInputs.forEach((input, i) => { input.value = schedule.weekdays[i] || ''; });
       schedule.overrides.forEach(addOverride);
+    } else {
+      try {
+        document.querySelector('#timezone').value = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      } catch {
+        // Leave the field empty if the browser cannot suggest a time zone.
+      }
     }
     form.hidden = false; ready = true; status.textContent = '';
-    send('capabilities', { features: { save: true } });
+    if (!send('capabilities', { features: { save: true } })) {
+      status.textContent = 'Could not notify Chaster that the page is ready. Reopen this page and try again.';
+    }
   } catch {
     status.textContent = 'Unable to load configuration. Reopen this page from Chaster and try again.';
   }
@@ -59,21 +95,37 @@ window.addEventListener('message', async e => {
   try { message = JSON.parse(e.data); } catch { return; }
   if (!message || message.type !== 'chaster' || message.event !== 'partner_configuration_save' || saving) return;
   saving = true;
-  send('save_loading');
   try {
-    if (!form.reportValidity()) throw new Error();
+    if (saveUncertain) {
+      finishSave('save_failed', 'The previous save may have succeeded. Reopen this page to check the saved schedule before trying again.');
+      return;
+    }
+    if (!send('save_loading')) {
+      finishSave('save_failed', 'Could not notify Chaster that saving started. Reopen this page and try again.');
+      return;
+    }
+    status.textContent = 'Saving…';
+    if (!form.reportValidity()) {
+      finishSave('save_failed', 'Check the required fields and try again.');
+      return;
+    }
     const schedule = {
       timezone: document.querySelector('#timezone').value.trim(),
       weekdays: dayInputs.map(input => input.value || null),
       overrides: Array.from(overrides.children, row => ({ date: row.children[0].value, time: row.children[1].value || null })),
     };
-    const response = await fetch('/api/configuration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token, schedule }) });
-    if (!response.ok) throw new Error();
-    status.textContent = 'Saved.';
-    send('save_success');
+    const response = await saveSchedule(schedule);
+    if (response.ok) {
+      finishSave('save_success', 'Saved.');
+    } else if (response.status === 400 || response.status === 413 || response.status === 422) {
+      finishSave('save_failed', 'The schedule was rejected. Check the time zone, dates and times, then try again.');
+    } else {
+      saveUncertain = true;
+      finishSave('save_failed', 'Could not confirm the save. It may have succeeded; reopen this page to check the saved schedule before trying again.');
+    }
   } catch {
-    status.textContent = 'Could not save. Check the time zone, dates and times, then try again.';
-    send('save_failed');
+    saveUncertain = true;
+    finishSave('save_failed', 'The save could not be confirmed (connection error or timeout). It may have succeeded; reopen this page to check the saved schedule before trying again.');
   } finally { saving = false; }
 });
 init();
