@@ -15,22 +15,81 @@ const dayInputs = days.map(day => {
   return { input, wakeup };
 });
 const overrides = document.querySelector('#overrides');
+const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function formatDate(date) {
+  return `${date.getUTCDate()} ${months[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+}
+function updateOverride(row) {
+  const { date, time, wakeup, disabled, description, legacyWarning, legacyMissing } = row.overrideFields;
+  time.disabled = wakeup.disabled = disabled.checked;
+  legacyWarning.hidden = disabled.checked || !legacyMissing || !!(legacyMissing === 'wakeup' ? wakeup.value : time.value);
+  const start = new Date(`${date.value}T00:00:00Z`);
+  if (!date.value || Number.isNaN(start.getTime()) || start.toISOString().slice(0, 10) !== date.value) {
+    description.textContent = 'Choose the local date on which this night begins.';
+    return;
+  }
+  const beginning = formatDate(start);
+  if (disabled.checked) {
+    description.textContent = `Night beginning ${beginning} (disabled).`;
+    return;
+  }
+  const weekly = dayInputs[(start.getUTCDay() + 6) % 7];
+  const bed = time.value || weekly.input.value;
+  const wake = wakeup.value || weekly.wakeup.value;
+  // Do not imply that a legacy missing value has been accepted from the week.
+  if (!legacyWarning.hidden || !bed || !wake || bed === wake) {
+    description.textContent = `Night beginning ${beginning}; wake-up date depends on the times.`;
+    return;
+  }
+  const end = new Date(start.getTime());
+  if (wake < bed) end.setUTCDate(end.getUTCDate() + 1);
+  description.textContent = `${beginning} → ${formatDate(end)} (local dates).`;
+}
 function addOverride(entry = {}) {
   if (overrides.children.length >= 50) return;
   const row = document.createElement('div');
+  row.className = 'override';
+  const dateLabel = document.createElement('label');
+  dateLabel.textContent = 'Night begins (local date) ';
   const date = document.createElement('input');
   date.type = 'date'; date.required = true; date.value = entry.date || '';
-  date.setAttribute('aria-label', 'Override date');
+  dateLabel.append(date);
+  const description = document.createElement('p');
+  description.setAttribute('aria-live', 'polite');
+  const timeLabel = document.createElement('label');
+  timeLabel.textContent = 'Bedtime (blank = weekly default) ';
   const time = document.createElement('input');
   time.type = 'time'; time.value = entry.time || '';
-  time.setAttribute('aria-label', 'Override time (empty means disabled)');
+  timeLabel.append(time);
+  const wakeupLabel = document.createElement('label');
+  wakeupLabel.textContent = 'Wake-up (blank = weekly default) ';
   const wakeup = document.createElement('input');
   wakeup.type = 'time'; wakeup.value = entry.wakeup || '';
-  wakeup.setAttribute('aria-label', 'Override wake-up');
+  wakeupLabel.append(wakeup);
+  const disabledLabel = document.createElement('label');
+  const disabled = document.createElement('input');
+  disabled.type = 'checkbox';
+  disabled.checked = entry.mode === 'disabled' || (entry.mode == null && !entry.time && !entry.wakeup && !!entry.date);
+  disabledLabel.append(disabled, document.createTextNode(' Disable this entire night'));
+  const legacyMissing = entry.mode == null && entry.time && !entry.wakeup ? 'wakeup'
+    : entry.mode == null && entry.wakeup && !entry.time ? 'bedtime' : null;
+  const legacyWarning = document.createElement('p');
+  legacyWarning.className = 'override-warning';
+  legacyWarning.textContent = `This older override is missing its ${legacyMissing === 'wakeup' ? 'wake-up' : 'bedtime'}. Enter it before saving, or disable or remove this override. It will not automatically use the weekly default.`;
   const remove = document.createElement('button');
-  remove.type = 'button'; remove.textContent = 'Remove';
+  remove.type = 'button'; remove.textContent = 'Remove override';
   remove.addEventListener('click', () => row.remove());
-  row.append(date, time, wakeup, remove); overrides.append(row);
+  row.overrideFields = { date, time, wakeup, disabled, description, legacyWarning, legacyMissing };
+  for (const input of [date, time, wakeup]) input.addEventListener('input', () => updateOverride(row));
+  disabled.addEventListener('change', () => updateOverride(row));
+  row.append(dateLabel, description, timeLabel, wakeupLabel, disabledLabel, legacyWarning, remove);
+  overrides.append(row);
+  updateOverride(row);
+}
+for (const { input, wakeup } of dayInputs) {
+  for (const field of [input, wakeup]) {
+    field.addEventListener('input', () => Array.from(overrides.children).forEach(updateOverride));
+  }
 }
 document.querySelector('#add').addEventListener('click', () => addOverride());
 document.querySelector('#generate-secret').addEventListener('click', () => {
@@ -122,6 +181,15 @@ window.addEventListener('message', async e => {
       return;
     }
     status.textContent = 'Saving…';
+    for (const row of overrides.children) {
+      updateOverride(row);
+      const { time, wakeup, disabled, legacyMissing } = row.overrideFields;
+      if (!disabled.checked && legacyMissing && !(legacyMissing === 'wakeup' ? wakeup.value : time.value)) {
+        finishSave('save_failed', `An older override is missing its ${legacyMissing === 'wakeup' ? 'wake-up' : 'bedtime'}. Enter it, or disable or remove the override before saving.`);
+        (legacyMissing === 'wakeup' ? wakeup : time).focus();
+        return;
+      }
+    }
     if (!form.reportValidity()) {
       finishSave('save_failed', 'Check the required fields and try again.');
       return;
@@ -130,7 +198,10 @@ window.addEventListener('message', async e => {
       timezone: document.querySelector('#timezone').value.trim(),
       weekdays: dayInputs.map(({ input }) => input.value || null),
       wakeups: dayInputs.map(({ wakeup }) => wakeup.value || null),
-      overrides: Array.from(overrides.children, row => ({ date: row.children[0].value, time: row.children[1].value || null, wakeup: row.children[2].value || null })),
+      overrides: Array.from(overrides.children, row => {
+        const { date, time, wakeup, disabled } = row.overrideFields;
+        return { date: date.value, mode: disabled.checked ? 'disabled' : 'custom', time: disabled.checked ? null : time.value || null, wakeup: disabled.checked ? null : wakeup.value || null };
+      }),
     };
     const response = await saveSchedule(schedule, document.querySelector('#secret').value);
     if (response.ok) {

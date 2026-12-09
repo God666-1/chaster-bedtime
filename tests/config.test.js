@@ -21,6 +21,7 @@ function setup({ schedule = null, secret = null, canManageSecret = false, zone =
       setAttribute(name, value) { this.attributes[name] = value; },
       addEventListener(type, callback) { this.listeners[type] = callback; },
       reportValidity() { return this.valid !== false; },
+      focus() { this.focused = true; },
       remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); },
     };
   }
@@ -138,9 +139,7 @@ test('wake-ups and overrides load, serialize and permit correction after rejecti
   const env = setup({ schedule, save(options) {
     const { schedule: submitted } = JSON.parse(options.body);
     const validPair = (bed, wake) => (bed === null && wake === null) || (bed && wake && bed !== wake);
-    const valid = submitted.weekdays.every((bed, i) => validPair(bed, submitted.wakeups[i])) &&
-      submitted.overrides.every(({ time, wakeup }) => validPair(time, wakeup));
-    return Promise.resolve(response(valid ? 204 : 400));
+    return Promise.resolve(response(submitted.weekdays.every((bed, i) => validPair(bed, submitted.wakeups[i])) ? 204 : 400));
   } });
   await tick();
   const monday = env.elements.weekdays.children[0].children;
@@ -148,22 +147,22 @@ test('wake-ups and overrides load, serialize and permit correction after rejecti
   assert.equal(monday[0].value, '22:00');
   assert.equal(monday[2].value, '07:00');
   assert.equal(monday[2].attributes['aria-label'], 'Monday wake-up');
-  assert.equal(first.children[2].value, '08:00');
-  assert.equal(second.children[2].value, '');
-  second.children[3].listeners.click();
+  assert.equal(first.overrideFields.wakeup.value, '08:00');
+  assert.equal(second.overrideFields.disabled.checked, true);
+  second.children.at(-1).listeners.click();
   env.elements.add.listeners.click();
-  const added = env.elements.overrides.children[1];
-  added.children[0].value = '2026-12-11';
-  added.children[1].value = '21:30';
+  const added = env.elements.overrides.children[1].overrideFields;
+  added.date.value = '2026-12-11';
+  added.time.value = '21:30';
   monday[2].value = '';
   await env.send();
   assert.equal(events(env).at(-1), 'save_failed');
   assert.match(env.elements.status.textContent, /schedule was rejected/);
   const rejected = JSON.parse(env.calls[1].options.body);
   assert.equal(rejected.schedule.wakeups[0], null);
-  assert.equal(rejected.schedule.overrides[1].wakeup, null);
+  assert.deepEqual(rejected.schedule.overrides[1], { date: '2026-12-11', mode: 'custom', time: '21:30', wakeup: null });
   monday[2].value = '06:30';
-  added.children[2].value = '06:00';
+  added.wakeup.value = '06:00';
   await env.send();
   assert.equal(env.calls.length, 3);
   const saved = JSON.parse(env.calls[2].options.body);
@@ -173,7 +172,7 @@ test('wake-ups and overrides load, serialize and permit correction after rejecti
       timezone: 'Europe/Berlin',
       weekdays: ['22:00', null, null, null, null, null, null],
       wakeups: ['06:30', null, null, null, null, null, null],
-      overrides: [{ date: '2026-12-09', time: '23:00', wakeup: '08:00' }, { date: '2026-12-11', time: '21:30', wakeup: '06:00' }],
+      overrides: [{ date: '2026-12-09', mode: 'custom', time: '23:00', wakeup: '08:00' }, { date: '2026-12-11', mode: 'custom', time: '21:30', wakeup: '06:00' }],
     },
   });
   assert.deepEqual(events(env), ['capabilities', 'save_loading', 'save_failed', 'save_loading', 'save_success']);
@@ -191,11 +190,147 @@ test('failed configuration load keeps the form hidden and cannot save', async ()
   assert.deepEqual(events(env), []);
 });
 
-test('legacy schedules leave missing wake-ups empty', async () => {
-  const env = setup({ schedule: { timezone: 'UTC', weekdays: ['22:00', null, null, null, null, null, null], overrides: [{ date: '2026-12-09', time: '23:00' }] } });
+test('legacy missing wake-up must be entered even when a weekly default exists', async () => {
+  const env = setup({ schedule: {
+    timezone: 'UTC', weekdays: [null, null, '22:00', null, null, null, null],
+    wakeups: [null, null, '07:00', null, null, null, null],
+    overrides: [{ date: '2026-12-09', time: '23:00' }],
+  } });
+  await tick();
+  const fields = env.elements.overrides.children[0].overrideFields;
+  assert.equal(fields.wakeup.value, '');
+  assert.equal(fields.legacyWarning.hidden, false);
+  assert.match(fields.legacyWarning.textContent, /will not automatically use the weekly default/);
+  assert.match(fields.description.textContent, /wake-up date depends on the times/);
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  assert.equal(fields.wakeup.focused, true);
+  assert.match(env.elements.status.textContent, /older override is missing its wake-up/);
+  assert.equal(events(env).at(-1), 'save_failed');
+  fields.wakeup.value = '07:00';
+  fields.wakeup.listeners.input();
+  assert.equal(fields.legacyWarning.hidden, true);
+  assert.equal(fields.description.textContent, '9 Dec 2026 → 10 Dec 2026 (local dates).');
+  await env.send();
+  assert.deepEqual(JSON.parse(env.calls[1].options.body).schedule.overrides, [
+    { date: '2026-12-09', mode: 'custom', time: '23:00', wakeup: '07:00' },
+  ]);
+});
+
+test('overrides use independent defaults, legacy disabled mode and reversible disabling', async () => {
+  const env = setup({ schedule: {
+    timezone: 'UTC', weekdays: [null, null, null, null, '22:00', '22:00', null],
+    wakeups: [null, null, null, null, '07:00', '07:00', null],
+    overrides: [
+      { date: '2026-11-20', mode: 'custom', time: '23:00', wakeup: null },
+      { date: '2026-11-21', mode: 'custom', time: null, wakeup: '08:00' },
+      { date: '2026-11-22', mode: 'custom', time: null, wakeup: null },
+      { date: '2026-11-23', time: null, wakeup: null },
+      { date: '2026-11-24', mode: 'disabled', time: null, wakeup: null },
+      { date: '2026-11-27', mode: 'custom', time: null, wakeup: null },
+    ],
+  } });
+  await tick();
+  const [first, second, noop, legacyDisabled, explicitDisabled, weeklyNoop] = env.elements.overrides.children.map(row => row.overrideFields);
+  assert.equal(first.description.textContent, '20 Nov 2026 → 21 Nov 2026 (local dates).');
+  assert.equal(second.description.textContent, '21 Nov 2026 → 22 Nov 2026 (local dates).');
+  assert.equal(noop.disabled.checked, false);
+  assert.equal(weeklyNoop.disabled.checked, false);
+  assert.equal(weeklyNoop.description.textContent, '27 Nov 2026 → 28 Nov 2026 (local dates).');
+  assert.equal(legacyDisabled.disabled.checked, true);
+  assert.equal(explicitDisabled.disabled.checked, true);
+  first.disabled.checked = true;
+  first.disabled.listeners.change();
+  assert.equal(first.time.disabled, true);
+  assert.equal(first.wakeup.disabled, true);
+  assert.equal(first.description.textContent, 'Night beginning 20 Nov 2026 (disabled).');
+  await env.send();
+  assert.deepEqual(JSON.parse(env.calls[1].options.body).schedule.overrides, [
+    { date: '2026-11-20', mode: 'disabled', time: null, wakeup: null },
+    { date: '2026-11-21', mode: 'custom', time: null, wakeup: '08:00' },
+    { date: '2026-11-22', mode: 'custom', time: null, wakeup: null },
+    { date: '2026-11-23', mode: 'disabled', time: null, wakeup: null },
+    { date: '2026-11-24', mode: 'disabled', time: null, wakeup: null },
+    { date: '2026-11-27', mode: 'custom', time: null, wakeup: null },
+  ]);
+  first.disabled.checked = false;
+  first.disabled.listeners.change();
+  assert.equal(first.time.disabled, false);
+  assert.equal(first.time.value, '23:00');
+  await env.send();
+  assert.deepEqual(JSON.parse(env.calls[2].options.body).schedule.overrides[0],
+    { date: '2026-11-20', mode: 'custom', time: '23:00', wakeup: null });
+});
+
+test('local date descriptions follow effective times and weekly edits', async () => {
+  const env = setup({ schedule: {
+    timezone: 'UTC', weekdays: [null, null, null, null, '22:00', null, null],
+    wakeups: [null, null, null, null, '07:00', null, null], overrides: [],
+  } });
+  await tick();
+  env.elements.add.listeners.click();
+  const fields = env.elements.overrides.children[0].overrideFields;
+  assert.equal(fields.disabled.checked, false);
+  assert.match(fields.description.textContent, /Choose the local date/);
+  fields.date.value = '2026-11-20';
+  fields.date.listeners.input();
+  assert.equal(fields.description.textContent, '20 Nov 2026 → 21 Nov 2026 (local dates).');
+  fields.wakeup.value = '23:00';
+  fields.wakeup.listeners.input();
+  assert.equal(fields.description.textContent, '20 Nov 2026 → 20 Nov 2026 (local dates).');
+  const fridayBedtime = env.elements.weekdays.children[8].children[0];
+  fridayBedtime.value = '23:00';
+  fridayBedtime.listeners.input();
+  assert.match(fields.description.textContent, /wake-up date depends on the times/);
+  fridayBedtime.value = '';
+  fridayBedtime.listeners.input();
+  assert.match(fields.description.textContent, /wake-up date depends on the times/);
+  fields.date.value = '2026-12-31';
+  fields.time.value = '23:00';
+  fields.wakeup.value = '06:00';
+  fields.date.listeners.input();
+  assert.equal(fields.description.textContent, '31 Dec 2026 → 1 Jan 2027 (local dates).');
+  fields.date.value = '2028-02-28';
+  fields.date.listeners.input();
+  assert.equal(fields.description.textContent, '28 Feb 2028 → 29 Feb 2028 (local dates).');
+});
+
+test('legacy schedules without weekly wake-ups do not infer missing override wake-ups', async () => {
+  const env = setup({ schedule: {
+    timezone: 'UTC', weekdays: ['22:00', null, null, null, null, null, null],
+    overrides: [{ date: '2026-12-07', time: '23:00' }],
+  } });
   await tick();
   assert.equal(env.elements.weekdays.children[0].children[2].value, '');
-  assert.equal(env.elements.overrides.children[0].children[2].value, '');
+  assert.equal(env.elements.overrides.children[0].overrideFields.wakeup.value, '');
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  assert.match(env.elements.status.textContent, /missing its wake-up/);
+});
+
+test('legacy partial overrides can be deliberately disabled or removed', async () => {
+  const env = setup({ schedule: {
+    timezone: 'UTC', weekdays: Array(7).fill(null), wakeups: Array(7).fill(null),
+    overrides: [{ date: '2026-12-09', time: '23:00' }, { date: '2026-12-10', wakeup: '07:00' }],
+  } });
+  await tick();
+  const [first, second] = env.elements.overrides.children;
+  first.overrideFields.disabled.checked = true;
+  first.overrideFields.disabled.listeners.change();
+  assert.equal(first.overrideFields.legacyWarning.hidden, true);
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  assert.match(env.elements.status.textContent, /missing its bedtime/);
+  second.children.at(-1).listeners.click();
+  await env.send();
+  assert.deepEqual(JSON.parse(env.calls[1].options.body).schedule.overrides,
+    [{ date: '2026-12-09', mode: 'disabled', time: null, wakeup: null }]);
+  first.overrideFields.disabled.checked = false;
+  first.overrideFields.disabled.listeners.change();
+  assert.equal(first.overrideFields.time.value, '23:00');
+  assert.equal(first.overrideFields.legacyWarning.hidden, false);
+  await env.send();
+  assert.equal(env.calls.length, 2);
 });
 
 test('rejects untrusted messages and fails closed for untrusted referrers', async () => {
