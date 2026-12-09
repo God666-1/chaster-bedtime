@@ -27,6 +27,9 @@ pub(crate) struct Schedule {
     timezone: String,
     // Monday through Sunday; null means disabled.
     weekdays: [Option<String>; 7],
+    // Absent in legacy configurations. Never infer a wake-up time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wakeups: Option<[Option<String>; 7]>,
     overrides: Vec<Override>,
 }
 
@@ -44,6 +47,8 @@ pub(crate) struct Today {
 struct Override {
     date: String,
     time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wakeup: Option<String>,
 }
 
 impl Schedule {
@@ -78,21 +83,66 @@ impl Schedule {
         })
     }
 
+    // Legacy schedules remain readable, but cannot be saved or evaluated until migrated.
+    pub(crate) fn complete(&self) -> bool {
+        self.valid() && self.wakeups.as_ref().is_some_and(|wakeups| {
+            self.weekdays.iter().zip(wakeups).all(|(bed, wake)| pair_valid(bed, wake))
+                && self.overrides.iter().all(|entry| pair_valid(&entry.time, &entry.wakeup))
+        })
+    }
+
+    pub(crate) fn nighttime(&self, now: chrono::DateTime<chrono::Utc>) -> Result<bool, ()> {
+        use chrono::{Datelike, TimeZone};
+        if !self.complete() { return Err(()); }
+        let tz: chrono_tz::Tz = self.timezone.parse().map_err(|_| ())?;
+        let date = now.with_timezone(&tz).date_naive();
+        let yesterday = date.pred_opt().ok_or(())?;
+        let mut intervals = Vec::new();
+        for day in [yesterday, date] {
+            let day_string = day.format("%Y-%m-%d").to_string();
+            let index = day.weekday().num_days_from_monday() as usize;
+            let (bed, wake) = self.overrides.iter().find(|entry| entry.date == day_string)
+                .map(|entry| (&entry.time, &entry.wakeup))
+                .unwrap_or((&self.weekdays[index], &self.wakeups.as_ref().ok_or(())?[index]));
+            if let (Some(bed), Some(wake)) = (bed, wake) {
+                let bed = chrono::NaiveTime::parse_from_str(bed, "%H:%M").map_err(|_| ())?;
+                let wake = chrono::NaiveTime::parse_from_str(wake, "%H:%M").map_err(|_| ())?;
+                let end_day = if wake < bed { day.succ_opt().ok_or(())? } else { day };
+                let start = tz.from_local_datetime(&day.and_time(bed)).single().ok_or(())?.with_timezone(&chrono::Utc);
+                let end = tz.from_local_datetime(&end_day.and_time(wake)).single().ok_or(())?.with_timezone(&chrono::Utc);
+                if end <= start { return Err(()); }
+                intervals.push((start, end));
+            }
+        }
+        if intervals.len() == 2 && intervals[0].1 > intervals[1].0 { return Err(()); }
+        Ok(intervals.iter().any(|(start, end)| *start <= now && now < *end))
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.timezone.parse::<chrono_tz::Tz>().is_ok()
             && self
                 .weekdays
                 .iter()
                 .all(|v| v.as_deref().is_none_or(valid_time))
+            && self.wakeups.as_ref().is_none_or(|times| times.iter().all(|v| v.as_deref().is_none_or(valid_time)))
             && self.overrides.len() <= 50
             && self.overrides.iter().enumerate().all(|(i, entry)| {
                 entry.date.len() == 10
                     && NaiveDate::parse_from_str(&entry.date, "%Y-%m-%d").is_ok()
                     && entry.time.as_deref().is_none_or(valid_time)
+                    && entry.wakeup.as_deref().is_none_or(valid_time)
                     && !self.overrides[..i]
                         .iter()
                         .any(|other| other.date == entry.date)
             })
+    }
+}
+
+fn pair_valid(bed: &Option<String>, wake: &Option<String>) -> bool {
+    match (bed, wake) {
+        (None, None) => true,
+        (Some(bed), Some(wake)) => bed != wake,
+        _ => false,
     }
 }
 
@@ -225,6 +275,20 @@ mod tests {
             resolve("2026-01-07T10:00:00Z")["instant"],
             "2026-01-07T22:30:00+00:00"
         );
+    }
+
+    #[test]
+    fn nighttime_uses_bedtime_date_and_rejects_legacy_and_dst() {
+        let schedule: Schedule = serde_json::from_value(json!({"timezone":"Europe/Berlin", "weekdays":["22:00",null,null,null,null,null,null], "wakeups":["07:00",null,null,null,null,null,null], "overrides":[{"date":"2026-01-06","time":null}]})).unwrap();
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc();
+        assert_eq!(schedule.nighttime(at("2026-01-05T21:00:00Z")), Ok(true));
+        assert_eq!(schedule.nighttime(at("2026-01-06T05:59:00Z")), Ok(true));
+        assert_eq!(schedule.nighttime(at("2026-01-06T06:00:00Z")), Ok(false));
+        let legacy: Schedule = serde_json::from_value(json!({"timezone":"UTC","weekdays":["22:00",null,null,null,null,null,null],"overrides":[]})).unwrap();
+        assert!(legacy.valid());
+        assert!(legacy.nighttime(at("2026-01-05T23:00:00Z")).is_err());
+        let dst: Schedule = serde_json::from_value(json!({"timezone":"Europe/Berlin","weekdays":[null,null,null,null,null,null,"02:30"],"wakeups":[null,null,null,null,null,null,"07:00"],"overrides":[]})).unwrap();
+        for date in ["2026-03-29T12:00:00Z", "2026-10-25T12:00:00Z"] { assert!(dst.nighttime(at(date)).is_err()); }
     }
 
     #[test]
