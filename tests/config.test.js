@@ -8,22 +8,29 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const script = fs.readFileSync(path.join(__dirname, '../web/config.js'), 'utf8');
+const html = fs.readFileSync(path.join(__dirname, '../web/config.html'), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const response = (status, body = {}) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 
-function setup({ schedule = null, zone = 'Europe/Berlin', referrer = 'https://chaster.app/config', post, save } = {}) {
+function setup({ schedule = null, secret = null, canManageSecret = false, zone = 'Europe/Berlin', referrer = 'https://chaster.app/config', post, load, save } = {}) {
   const elements = {};
   function element() {
     return {
-      children: [], value: '', textContent: '', hidden: true, listeners: {},
-      append(...children) { this.children.push(...children); },
-      setAttribute() {},
+      children: [], value: '', textContent: '', hidden: false, listeners: {}, attributes: {},
+      append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } },
+      setAttribute(name, value) { this.attributes[name] = value; },
       addEventListener(type, callback) { this.listeners[type] = callback; },
       reportValidity() { return this.valid !== false; },
-      remove() {},
+      remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); },
     };
   }
-  for (const id of ['status', 'schedule', 'weekdays', 'overrides', 'add', 'timezone', 'secret', 'generate-secret']) elements[id] = element();
+  for (const id of ['status', 'schedule', 'weekdays', 'overrides', 'add', 'timezone', 'secret-section', 'secret-unavailable', 'secret', 'generate-secret']) {
+    const tag = html.match(new RegExp(`<[^>]+\\bid="${id}"[^>]*>`));
+    assert.ok(tag, `Missing #${id} in config.html`);
+    elements[id] = element();
+    elements[id].hidden = /\bhidden\b/.test(tag[0]);
+    elements[id].readOnly = /\breadonly\b/.test(tag[0]);
+  }
   const messages = [];
   const calls = [];
   const timers = new Map();
@@ -39,12 +46,13 @@ function setup({ schedule = null, zone = 'Europe/Berlin', referrer = 'https://ch
     document: { referrer, querySelector: selector => elements[selector.slice(1)], createElement: element, createTextNode: text => ({ textContent: text }) },
     window, location: { hash: '#' + encodeURIComponent(JSON.stringify({ partnerConfigurationToken: 'test-token' })), pathname: '/config' },
     history: { replaceState() {} }, URL, AbortController,
+    crypto: { getRandomValues(bytes) { bytes.forEach((_, i) => { bytes[i] = i; }); return bytes; } },
     Intl: { DateTimeFormat: () => ({ resolvedOptions: () => { if (zone instanceof Error) throw zone; return { timeZone: zone }; } }) },
     setTimeout(callback, ms) { const id = ++nextTimer; timers.set(id, { callback, ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
     fetch(url, options) {
       calls.push({ url, options });
-      if (url.endsWith('/load')) return Promise.resolve(response(200, { schedule }));
+      if (url.endsWith('/load')) return load ? load(options) : Promise.resolve(response(200, { schedule, secret, canManageSecret }));
       return save ? save(options) : Promise.resolve(response(204));
     },
   };
@@ -73,6 +81,121 @@ test('suggests an editable browser zone only for a new schedule', async () => {
   await tick();
   assert.equal(noZone.elements.timezone.value, '');
   assert.equal(noZone.elements.schedule.hidden, false);
+});
+
+test('pre-session secret controls stay hidden and saves omit the secret', async () => {
+  const section = html.match(/<section\b[^>]*\bid="secret-section"[^>]*>[\s\S]*?<\/section>/);
+  assert.ok(section, 'Secret section is missing from config.html');
+  assert.match(section[0], /<input\b[^>]*\bid="secret"/);
+  assert.match(section[0], /<button\b[^>]*\bid="generate-secret"/);
+  let resolveLoad;
+  const env = setup({ load: () => new Promise(resolve => { resolveLoad = resolve; }) });
+  assert.equal(env.elements.schedule.hidden, true);
+  assert.equal(env.elements['secret-section'].hidden, true);
+  assert.equal(env.elements['secret-unavailable'].hidden, true);
+  await env.send(); // Saving is unavailable until loading completes.
+  assert.equal(env.calls.length, 1);
+  resolveLoad(response(200, { schedule: null, secret: null, canManageSecret: false }));
+  await tick();
+  assert.equal(env.elements.schedule.hidden, false);
+  assert.equal(env.elements['secret-section'].hidden, true);
+  assert.equal(env.elements['secret-unavailable'].hidden, false);
+  assert.equal(env.elements.secret.value, '');
+  await env.send();
+  const body = JSON.parse(env.calls[1].options.body);
+  assert.equal('secret' in body, false);
+  assert.deepEqual(body.schedule.wakeups, Array(7).fill(null));
+  assert.deepEqual(events(env), ['capabilities', 'save_loading', 'save_success']);
+  assert.equal(env.elements.status.textContent, 'Saved.');
+});
+
+test('running-session keyholder can load and rotate a secret', async () => {
+  const existingSecret = 'ab'.repeat(32);
+  const env = setup({ canManageSecret: true, secret: existingSecret });
+  await tick();
+  assert.equal(env.elements['secret-section'].hidden, false);
+  assert.equal(env.elements['secret-unavailable'].hidden, true);
+  assert.equal(env.elements.secret.readOnly, true);
+  assert.equal(env.elements.secret.value, existingSecret);
+  env.elements['generate-secret'].listeners.click();
+  const generated = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(2, '0')).join('');
+  assert.equal(env.elements.secret.value, generated);
+  await env.send();
+  assert.equal(JSON.parse(env.calls[1].options.body).secret, generated);
+  assert.deepEqual(events(env), ['capabilities', 'save_loading', 'save_success']);
+  assert.equal(env.elements.status.textContent, 'Saved.');
+  assert.equal(JSON.stringify(env.messages).includes(existingSecret), false);
+  assert.equal(JSON.stringify(env.messages).includes(generated), false);
+});
+
+test('wake-ups and overrides load, serialize and permit correction after rejection', async () => {
+  const schedule = {
+    timezone: 'Europe/Berlin',
+    weekdays: ['22:00', null, null, null, null, null, null],
+    wakeups: ['07:00', null, null, null, null, null, null],
+    overrides: [{ date: '2026-12-09', time: '23:00', wakeup: '08:00' }, { date: '2026-12-10', time: null }],
+  };
+  const env = setup({ schedule, save(options) {
+    const { schedule: submitted } = JSON.parse(options.body);
+    const validPair = (bed, wake) => (bed === null && wake === null) || (bed && wake && bed !== wake);
+    const valid = submitted.weekdays.every((bed, i) => validPair(bed, submitted.wakeups[i])) &&
+      submitted.overrides.every(({ time, wakeup }) => validPair(time, wakeup));
+    return Promise.resolve(response(valid ? 204 : 400));
+  } });
+  await tick();
+  const monday = env.elements.weekdays.children[0].children;
+  const [first, second] = env.elements.overrides.children;
+  assert.equal(monday[0].value, '22:00');
+  assert.equal(monday[2].value, '07:00');
+  assert.equal(monday[2].attributes['aria-label'], 'Monday wake-up');
+  assert.equal(first.children[2].value, '08:00');
+  assert.equal(second.children[2].value, '');
+  second.children[3].listeners.click();
+  env.elements.add.listeners.click();
+  const added = env.elements.overrides.children[1];
+  added.children[0].value = '2026-12-11';
+  added.children[1].value = '21:30';
+  monday[2].value = '';
+  await env.send();
+  assert.equal(events(env).at(-1), 'save_failed');
+  assert.match(env.elements.status.textContent, /schedule was rejected/);
+  const rejected = JSON.parse(env.calls[1].options.body);
+  assert.equal(rejected.schedule.wakeups[0], null);
+  assert.equal(rejected.schedule.overrides[1].wakeup, null);
+  monday[2].value = '06:30';
+  added.children[2].value = '06:00';
+  await env.send();
+  assert.equal(env.calls.length, 3);
+  const saved = JSON.parse(env.calls[2].options.body);
+  assert.deepEqual(saved, {
+    configurationToken: 'test-token',
+    schedule: {
+      timezone: 'Europe/Berlin',
+      weekdays: ['22:00', null, null, null, null, null, null],
+      wakeups: ['06:30', null, null, null, null, null, null],
+      overrides: [{ date: '2026-12-09', time: '23:00', wakeup: '08:00' }, { date: '2026-12-11', time: '21:30', wakeup: '06:00' }],
+    },
+  });
+  assert.deepEqual(events(env), ['capabilities', 'save_loading', 'save_failed', 'save_loading', 'save_success']);
+  assert.equal(env.elements.status.textContent, 'Saved.');
+});
+
+test('failed configuration load keeps the form hidden and cannot save', async () => {
+  const env = setup({ load: () => Promise.resolve(response(403)) });
+  await tick();
+  assert.equal(env.elements.schedule.hidden, true);
+  assert.equal(env.elements['secret-section'].hidden, true);
+  assert.match(env.elements.status.textContent, /Unable to load/);
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  assert.deepEqual(events(env), []);
+});
+
+test('legacy schedules leave missing wake-ups empty', async () => {
+  const env = setup({ schedule: { timezone: 'UTC', weekdays: ['22:00', null, null, null, null, null, null], overrides: [{ date: '2026-12-09', time: '23:00' }] } });
+  await tick();
+  assert.equal(env.elements.weekdays.children[0].children[2].value, '');
+  assert.equal(env.elements.overrides.children[0].children[2].value, '');
 });
 
 test('rejects untrusted messages and fails closed for untrusted referrers', async () => {
