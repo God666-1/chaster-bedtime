@@ -24,8 +24,11 @@ async function showSession() {
     } else if (response.status === 400 || response.status === 401) {
       status.textContent = 'Could not verify your session. Reopen Bedtime from Chaster.';
     } else if (response.ok) {
-      const { role } = await response.json();
+      const { role, today } = await response.json();
       status.textContent = `Chaster session verified · ${role}`;
+      if (today) {
+        status.textContent += ` · ${today.date} (${today.timezone}): ${today.time ? `bedtime ${today.time}` : 'bedtime disabled'}`;
+      }
     } else {
       throw new Error();
     }

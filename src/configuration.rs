@@ -1,0 +1,214 @@
+use crate::Chaster;
+use axum::{
+    Json,
+    extract::{State, rejection::JsonRejection},
+    http::StatusCode,
+};
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LoadRequest {
+    configuration_token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SaveRequest {
+    configuration_token: String,
+    schedule: Schedule,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Schedule {
+    timezone: String,
+    // Monday through Sunday; null means disabled.
+    weekdays: [Option<String>; 7],
+    overrides: Vec<Override>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Today {
+    date: String,
+    timezone: String,
+    time: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Override {
+    date: String,
+    time: Option<String>,
+}
+
+impl Schedule {
+    pub(crate) fn today(&self, now: chrono::DateTime<chrono::Utc>) -> Option<Today> {
+        use chrono::Datelike;
+        if !self.valid() {
+            return None;
+        }
+        let tz: chrono_tz::Tz = self.timezone.parse().ok()?;
+        let date = now.with_timezone(&tz).date_naive();
+        let date_string = date.format("%Y-%m-%d").to_string();
+        let time = self
+            .overrides
+            .iter()
+            .find(|entry| entry.date == date_string)
+            .map(|entry| entry.time.clone())
+            .unwrap_or_else(|| {
+                self.weekdays[date.weekday().num_days_from_monday() as usize].clone()
+            });
+        Some(Today {
+            date: date_string,
+            timezone: self.timezone.clone(),
+            time,
+        })
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.timezone.parse::<chrono_tz::Tz>().is_ok()
+            && self
+                .weekdays
+                .iter()
+                .all(|v| v.as_deref().is_none_or(valid_time))
+            && self.overrides.len() <= 50
+            && self.overrides.iter().enumerate().all(|(i, entry)| {
+                entry.date.len() == 10
+                    && NaiveDate::parse_from_str(&entry.date, "%Y-%m-%d").is_ok()
+                    && entry.time.as_deref().is_none_or(valid_time)
+                    && !self.overrides[..i]
+                        .iter()
+                        .any(|other| other.date == entry.date)
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_date_and_override_replace_weekly_time() {
+        let schedule: Schedule = serde_json::from_value(json!({"timezone":"Europe/Berlin", "weekdays":["21:00","22:00",null,null,null,null,null], "overrides":[{"date":"2026-01-06","time":null},{"date":"2026-01-07","time":"23:30"}]})).unwrap();
+        let instant = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc();
+        let resolve = |s| serde_json::to_value(schedule.today(instant(s)).unwrap()).unwrap();
+        assert_eq!(resolve("2026-01-05T20:00:00Z")["time"], "21:00");
+        assert_eq!(resolve("2026-01-05T23:30:00Z")["date"], "2026-01-06");
+        assert!(resolve("2026-01-05T23:30:00Z")["time"].is_null());
+        assert_eq!(resolve("2026-01-07T10:00:00Z")["time"], "23:30");
+    }
+}
+
+fn valid_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5
+        && b[2] == b':'
+        && b[0..2].iter().all(u8::is_ascii_digit)
+        && b[3..5].iter().all(u8::is_ascii_digit)
+        && (b[0] - b'0') * 10 + b[1] - b'0' < 24
+        && (b[3] - b'0') * 10 + b[4] - b'0' < 60
+}
+
+fn token_url(chaster: &Chaster, token: &str) -> Result<reqwest::Url, StatusCode> {
+    if token.is_empty()
+        || token.len() > 512
+        || matches!(token, "." | "..")
+        || token.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut url = chaster.configurations_url.clone();
+    url.path_segments_mut()
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .pop_if_empty()
+        .push(token);
+    Ok(url)
+}
+
+async fn fetch_config(chaster: &Chaster, token: &str) -> Result<Value, StatusCode> {
+    let url = token_url(chaster, token)?;
+    let developer = chaster
+        .developer_token
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let response = chaster
+        .client
+        .get(url)
+        .bearer_auth(developer)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    match response.status() {
+        StatusCode::OK => {
+            let value: Value = response.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let config = value
+                .get("config")
+                .filter(|v| v.is_object())
+                .ok_or(StatusCode::BAD_GATEWAY)?;
+            Ok(config.clone())
+        }
+        StatusCode::BAD_REQUEST
+        | StatusCode::UNAUTHORIZED
+        | StatusCode::FORBIDDEN
+        | StatusCode::NOT_FOUND => Err(StatusCode::UNAUTHORIZED),
+        _ => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
+pub(crate) async fn load(
+    State(chaster): State<Chaster>,
+    request: Result<Json<LoadRequest>, JsonRejection>,
+) -> Result<Json<Value>, StatusCode> {
+    let Json(request) = request.map_err(|e| e.status())?;
+    let config = fetch_config(&chaster, &request.configuration_token).await?;
+    let schedule = config.get("bedtime").cloned().unwrap_or(Value::Null);
+    if !schedule.is_null() {
+        let parsed: Schedule =
+            serde_json::from_value(schedule.clone()).map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if !parsed.valid() {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+    }
+    Ok(Json(json!({ "schedule": schedule })))
+}
+
+pub(crate) async fn save(
+    State(chaster): State<Chaster>,
+    request: Result<Json<SaveRequest>, JsonRejection>,
+) -> Result<StatusCode, StatusCode> {
+    let Json(request) = request.map_err(|e| e.status())?;
+    if !request.schedule.valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut config = fetch_config(&chaster, &request.configuration_token).await?;
+    config
+        .as_object_mut()
+        .ok_or(StatusCode::BAD_GATEWAY)?
+        .insert(
+            "bedtime".into(),
+            serde_json::to_value(request.schedule).map_err(|_| StatusCode::BAD_REQUEST)?,
+        );
+    let url = token_url(&chaster, &request.configuration_token)?;
+    let developer = chaster
+        .developer_token
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let response = chaster
+        .client
+        .put(url)
+        .bearer_auth(developer)
+        .json(&json!({"config": config}))
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    match response.status() {
+        StatusCode::OK => Ok(StatusCode::NO_CONTENT),
+        StatusCode::BAD_REQUEST
+        | StatusCode::UNAUTHORIZED
+        | StatusCode::FORBIDDEN
+        | StatusCode::NOT_FOUND => Err(StatusCode::UNAUTHORIZED),
+        _ => Err(StatusCode::BAD_GATEWAY),
+    }
+}

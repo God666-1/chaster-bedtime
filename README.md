@@ -1,14 +1,18 @@
 # Bedtime for Chaster
 
-A read-only Chaster extension starter in Rust (Axum). The main page works as a standalone preview or inside Chaster's iframe. No database, Home Assistant integration, bedtime rules, or lock actions are included.
+A Chaster extension starter in Rust (Axum). The main page works as a standalone preview or inside Chaster's iframe. The configuration page stores a per-session bedtime schedule in Chaster. **This version does not enforce the schedule, send reminders, control Home Assistant, or perform lock actions.** No database is required.
 
 | Route | Purpose |
 | --- | --- |
 | `GET /` | Extension main page and standalone preview |
-| `POST /api/session` | Accepts `{"mainToken":"…"}` from the iframe and returns only the Chaster role |
+| `POST /api/session` | Accepts `{"mainToken":"…"}` and returns the Chaster role and, if configured, the effective bedtime for the current local date |
+| `GET /config` | Chaster configuration iframe |
+| `POST /api/configuration/load`, `POST /api/configuration/save` | Load and save using a Chaster configuration token |
 | `GET /healthz` | Process health check; does not contact Chaster |
 
-The browser reads `mainToken` from the URI-encoded JSON fragment. The server uses the application developer token to call Chaster's `GET /api/extensions/auth/sessions/:mainToken`. Neither the developer token nor the upstream lock details are sent to the browser. The [main page](https://docs.chaster.app/api/extensions-api/create-your-extension/main-page) is the only required hosted page for this version; leave the optional configuration and webhook URLs unset.
+The browser reads `mainToken` from the URI-encoded JSON fragment. The server uses the application developer token to call Chaster's `GET /api/extensions/auth/sessions/:mainToken`. Neither the developer token nor the upstream lock details are sent to the browser. The [configuration page](https://docs.chaster.app/api/extensions-api/create-your-extension/configuration-page) uses `partnerConfigurationToken` to load and save the configuration via the server. Chaster authorizes the configuration token; the app does not accept a session ID from the browser. The server sends Chaster's documented `PUT` body `{ "config": ... }` and retains other configuration keys. Concurrent edits can overwrite one another.
+
+Set the configuration page URL to `https://bedtime.example.com/config` in the Chaster Developer Portal; leave the webhook URL unset. The iframe must be embedded by an HTTPS `chaster.app` origin and provide a referrer identifying that origin. It accepts save messages only from that parent and origin; if the referrer is unavailable it fails closed. Configure a required IANA time zone and up to seven optional local weekday times (Monday first). Add dated overrides to replace that local date's weekday time, or leave the override time blank to disable that date. Removing an override restores the weekly setting. Dates and times are stored as local calendar values; no DST gap/fold resolution or schedule execution is implemented yet. Settings apply to the Chaster configuration being edited, including initial lock configuration and running sessions where Chaster permits edits.
 
 ## Run locally
 
@@ -72,7 +76,7 @@ bedtime.example.com {
 }
 ```
 
-Keep port 3000 private; the systemd service binds to loopback. Expose HTTPS through the proxy, and configure request timeouts and rate limiting there, particularly for `POST /api/session` (which makes an upstream request). Don't cache or log bodies for that route: they contain short-lived Chaster credentials. Don't add `X-Frame-Options: DENY` or `SAMEORIGIN`; the app sets a Content Security Policy that allows Chaster to embed it.
+Keep port 3000 private; the systemd service binds to loopback. Expose HTTPS through the proxy, and configure request timeouts and rate limiting there, particularly for `POST /api/session` and `/api/configuration/*` (which make upstream requests). Don't cache or log request or response bodies for these routes: they contain short-lived Chaster credentials or private configuration. Never log Chaster configuration tokens or upstream URLs; restrict access to logs at the proxy and upstream client. Don't add `X-Frame-Options: DENY` or `SAMEORIGIN`; the app sets a Content Security Policy that allows Chaster to embed it.
 
 Run the service under a dedicated, unprivileged Debian account. The user unit sets resource limits and restricts process privileges and socket families, but it does not isolate the account's filesystem. Keep `.env` at mode `0600` and don't reuse the account for unrelated services.
 

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bedtime configuration</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/config.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Bedtime schedule</h1>
+    <p id="status" role="status">Loading configuration…</p>
+    <form id="schedule" hidden>
+      <label>Time zone (IANA, for example Europe/Berlin)
+        <input id="timezone" required placeholder="Europe/Berlin" autocomplete="off">
+      </label>
+      <p>Leave a day empty to disable bedtime on that weekday. Times are local to the selected time zone.</p>
+      <div id="weekdays"></div>
+      <h2>One-night overrides</h2>
+      <p>Each date replaces that day's weekly bedtime. Leave its time empty to disable bedtime for that date.</p>
+      <div id="overrides"></div>
+      <button type="button" id="add">Add date</button>
+      <p>Use Chaster's Save button to save these settings.</p>
+    </form>
+  </main>
+</body>
+</html>

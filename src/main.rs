@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 struct Chaster {
     client: Client,
     sessions_url: Url,
+    configurations_url: Url,
     developer_token: Option<String>,
 }
 
@@ -32,6 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let chaster = Chaster {
         client: chaster_client()?,
         sessions_url: Url::parse("https://api.chaster.app/api/extensions/auth/sessions/")?,
+        configurations_url: Url::parse("https://api.chaster.app/api/extensions/configurations/")?,
         developer_token,
     };
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
@@ -52,6 +54,16 @@ fn chaster_client() -> Result<Client, reqwest::Error> {
 fn app(chaster: Chaster) -> Router {
     Router::new()
         .route("/", get(main_page))
+        .route("/config", get(configuration_page))
+        .route("/config.js", get(configuration_script))
+        .route(
+            "/api/configuration/load",
+            post(configuration::load).layer(middleware::map_response(no_store)),
+        )
+        .route(
+            "/api/configuration/save",
+            post(configuration::save).layer(middleware::map_response(no_store)),
+        )
         .route("/app.js", get(app_script))
         .route("/style.css", get(stylesheet))
         .route("/healthz", get(|| async { "ok" }))
@@ -93,6 +105,18 @@ async fn main_page() -> ([(header::HeaderName, &'static str); 2], Html<&'static 
     )
 }
 
+async fn configuration_page() -> ([(header::HeaderName, &'static str); 2], Html<&'static str>) {
+    let (headers, _) = main_page().await;
+    (headers, Html(include_str!("../web/config.html")))
+}
+
+async fn configuration_script() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/config.js"),
+    )
+}
+
 async fn app_script() -> ([(header::HeaderName, &'static str); 1], &'static str) {
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
@@ -113,10 +137,25 @@ struct SessionRequest {
     main_token: String,
 }
 
-// Do not forward Chaster's lock object, user IDs or extension configuration.
-#[derive(Deserialize, Serialize)]
+// Only return the role and derived bedtime; never forward upstream lock or user data.
+#[derive(Deserialize)]
+struct SessionUpstream {
+    role: Role,
+    #[serde(default)]
+    session: Option<SessionConfig>,
+}
+
+#[derive(Deserialize)]
+struct SessionConfig {
+    #[serde(default)]
+    config: serde_json::Value,
+}
+
+#[derive(Serialize)]
 struct SessionView {
     role: Role,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    today: Option<configuration::Today>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -157,9 +196,19 @@ async fn session(
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     match upstream.status() {
         StatusCode::OK => upstream
-            .json::<SessionView>()
+            .json::<SessionUpstream>()
             .await
-            .map(Json)
+            .map(|upstream| {
+                let today = upstream
+                    .session
+                    .and_then(|session| session.config.get("bedtime").cloned())
+                    .and_then(|value| serde_json::from_value::<configuration::Schedule>(value).ok())
+                    .and_then(|schedule| schedule.today(chrono::Utc::now()));
+                Json(SessionView {
+                    role: upstream.role,
+                    today,
+                })
+            })
             .map_err(|_| StatusCode::BAD_GATEWAY),
         StatusCode::BAD_REQUEST
         | StatusCode::UNAUTHORIZED
@@ -168,6 +217,8 @@ async fn session(
         _ => Err(StatusCode::BAD_GATEWAY),
     }
 }
+
+mod configuration;
 
 #[cfg(test)]
 mod tests;
