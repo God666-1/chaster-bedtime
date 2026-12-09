@@ -54,6 +54,16 @@ To keep the user service running after logout and start it at boot, enable linge
 
 For a private preview before configuring HTTPS, run `ssh -N -L 3300:127.0.0.1:3000 chaster` locally and open <http://127.0.0.1:3300/>.
 
+If your NetBird reverse proxy requires a peer IP, use `systemctl --user edit chaster-bedtime` and add a machine-local drop-in:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/env BIND_ADDR=100.124.161.74:3000 %h/chaster-bedtime/chaster-bedtime
+```
+
+Use the server's actual NetBird IP and restart the service. In NetBird, target `http://100.124.161.74:3000` (HTTP, not HTTPS); keep TCP 3000 restricted to the proxy where your NetBird policy allows it. With this override, use the peer IP instead of `127.0.0.1` for the health check and the SSH tunnel's remote destination.
+
 For Chaster, expose the app at the root of a dedicated **public HTTPS** hostname. Proxy to `127.0.0.1:3000` from the host; the app itself speaks HTTP. For example, on a host running Caddy:
 
 ```caddyfile
