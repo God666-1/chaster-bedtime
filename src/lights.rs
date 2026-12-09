@@ -29,10 +29,12 @@ enum Observed {
     Unknown,
 }
 
+type LightKey = (String, String, String);
+// Observed state, last observation, last state change, and credential fingerprint.
+type LightObservation = (Observed, Instant, Instant, String);
+
 #[derive(Default)]
-pub(crate) struct LightStates(
-    HashMap<(String, String, String), (Observed, Instant, Instant, String)>,
-);
+pub(crate) struct LightStates(HashMap<LightKey, LightObservation>);
 
 impl LightStates {
     #[cfg(test)]
