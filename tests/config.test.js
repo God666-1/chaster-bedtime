@@ -138,7 +138,7 @@ test('wake-ups and overrides load, serialize and permit correction after rejecti
   };
   const env = setup({ schedule, save(options) {
     const { schedule: submitted } = JSON.parse(options.body);
-    const validPair = (bed, wake) => (bed === null && wake === null) || (bed && wake && bed !== wake);
+    const validPair = (bed, wake) => (bed === null && wake === null) || (bed && wake);
     return Promise.resolve(response(submitted.weekdays.every((bed, i) => validPair(bed, submitted.wakeups[i])) ? 204 : 400));
   } });
   await tick();
@@ -201,7 +201,7 @@ test('legacy missing wake-up must be entered even when a weekly default exists',
   assert.equal(fields.wakeup.value, '');
   assert.equal(fields.legacyWarning.hidden, false);
   assert.match(fields.legacyWarning.textContent, /will not automatically use the weekly default/);
-  assert.match(fields.description.textContent, /wake-up date depends on the times/);
+  assert.equal(fields.description.textContent, 'Bedtime 9 Dec 2026 → wake-up 10 Dec 2026 (following local day).');
   await env.send();
   assert.equal(env.calls.length, 1);
   assert.equal(fields.wakeup.focused, true);
@@ -210,7 +210,7 @@ test('legacy missing wake-up must be entered even when a weekly default exists',
   fields.wakeup.value = '07:00';
   fields.wakeup.listeners.input();
   assert.equal(fields.legacyWarning.hidden, true);
-  assert.equal(fields.description.textContent, '9 Dec 2026 → 10 Dec 2026 (local dates).');
+  assert.equal(fields.description.textContent, 'Bedtime 9 Dec 2026 → wake-up 10 Dec 2026 (following local day).');
   await env.send();
   assert.deepEqual(JSON.parse(env.calls[1].options.body).schedule.overrides, [
     { date: '2026-12-09', mode: 'custom', time: '23:00', wakeup: '07:00' },
@@ -232,18 +232,21 @@ test('overrides use independent defaults, legacy disabled mode and reversible di
   } });
   await tick();
   const [first, second, noop, legacyDisabled, explicitDisabled, weeklyNoop] = env.elements.overrides.children.map(row => row.overrideFields);
-  assert.equal(first.description.textContent, '20 Nov 2026 → 21 Nov 2026 (local dates).');
-  assert.equal(second.description.textContent, '21 Nov 2026 → 22 Nov 2026 (local dates).');
+  assert.equal(first.description.textContent, 'Bedtime 20 Nov 2026 → wake-up 21 Nov 2026 (following local day).');
+  assert.equal(second.description.textContent, 'Bedtime 21 Nov 2026 → wake-up 22 Nov 2026 (following local day).');
   assert.equal(noop.disabled.checked, false);
+  assert.equal(noop.description.textContent, 'Bedtime 22 Nov 2026 → wake-up 23 Nov 2026 (following local day).');
   assert.equal(weeklyNoop.disabled.checked, false);
-  assert.equal(weeklyNoop.description.textContent, '27 Nov 2026 → 28 Nov 2026 (local dates).');
+  assert.equal(weeklyNoop.description.textContent, 'Bedtime 27 Nov 2026 → wake-up 28 Nov 2026 (following local day).');
   assert.equal(legacyDisabled.disabled.checked, true);
+  assert.equal(legacyDisabled.description.textContent, 'Bedtime 23 Nov 2026 → wake-up 24 Nov 2026 (following local day; disabled).');
   assert.equal(explicitDisabled.disabled.checked, true);
+  assert.equal(explicitDisabled.description.textContent, 'Bedtime 24 Nov 2026 → wake-up 25 Nov 2026 (following local day; disabled).');
   first.disabled.checked = true;
   first.disabled.listeners.change();
   assert.equal(first.time.disabled, true);
   assert.equal(first.wakeup.disabled, true);
-  assert.equal(first.description.textContent, 'Night beginning 20 Nov 2026 (disabled).');
+  assert.equal(first.description.textContent, 'Bedtime 20 Nov 2026 → wake-up 21 Nov 2026 (following local day; disabled).');
   await env.send();
   assert.deepEqual(JSON.parse(env.calls[1].options.body).schedule.overrides, [
     { date: '2026-11-20', mode: 'disabled', time: null, wakeup: null },
@@ -262,37 +265,69 @@ test('overrides use independent defaults, legacy disabled mode and reversible di
     { date: '2026-11-20', mode: 'custom', time: '23:00', wakeup: null });
 });
 
-test('local date descriptions follow effective times and weekly edits', async () => {
+test('override dates always span to the following local day', async () => {
   const env = setup({ schedule: {
-    timezone: 'UTC', weekdays: [null, null, null, null, '22:00', null, null],
-    wakeups: [null, null, null, null, '07:00', null, null], overrides: [],
+    timezone: 'America/New_York', weekdays: [null, null, null, null, '21:00', null, null],
+    wakeups: [null, null, null, null, '23:00', null, null], overrides: [],
   } });
   await tick();
   env.elements.add.listeners.click();
-  const fields = env.elements.overrides.children[0].overrideFields;
+  const row = env.elements.overrides.children[0];
+  const fields = row.overrideFields;
   assert.equal(fields.disabled.checked, false);
+  assert.equal(fields.description.className, 'override-dates');
+  assert.equal(fields.description.attributes['aria-live'], 'polite');
+  assert.match(row.children[3].textContent, /Wake-up \(following day/);
+  assert.match(html, /Wake-up is always on the following local day/);
+  assert.match(html, /Equal times mean a 24-hour night/);
   assert.match(fields.description.textContent, /Choose the local date/);
+
+  // Both times inherited, including a PM wake-up later than bedtime.
   fields.date.value = '2026-11-20';
   fields.date.listeners.input();
-  assert.equal(fields.description.textContent, '20 Nov 2026 → 21 Nov 2026 (local dates).');
+  assert.equal(fields.description.textContent, 'Bedtime 20 Nov 2026 → wake-up 21 Nov 2026 (following local day).');
+  fields.time.value = '21:00';
   fields.wakeup.value = '23:00';
   fields.wakeup.listeners.input();
-  assert.equal(fields.description.textContent, '20 Nov 2026 → 20 Nov 2026 (local dates).');
-  const fridayBedtime = env.elements.weekdays.children[8].children[0];
-  fridayBedtime.value = '23:00';
-  fridayBedtime.listeners.input();
-  assert.match(fields.description.textContent, /wake-up date depends on the times/);
-  fridayBedtime.value = '';
-  fridayBedtime.listeners.input();
-  assert.match(fields.description.textContent, /wake-up date depends on the times/);
-  fields.date.value = '2026-12-31';
-  fields.time.value = '23:00';
-  fields.wakeup.value = '06:00';
-  fields.date.listeners.input();
-  assert.equal(fields.description.textContent, '31 Dec 2026 → 1 Jan 2027 (local dates).');
-  fields.date.value = '2028-02-28';
-  fields.date.listeners.input();
-  assert.equal(fields.description.textContent, '28 Feb 2028 → 29 Feb 2028 (local dates).');
+  assert.equal(fields.description.textContent, 'Bedtime 20 Nov 2026 → wake-up 21 Nov 2026 (following local day).');
+
+  // Neither value is set or inherited for this date, but the date span is still clear.
+  fields.time.value = '';
+  fields.wakeup.value = '';
+  for (const [date, expected] of [
+    ['2026-04-30', 'Bedtime 30 Apr 2026 → wake-up 1 May 2026 (following local day).'],
+    ['2026-12-31', 'Bedtime 31 Dec 2026 → wake-up 1 Jan 2027 (following local day).'],
+    ['2028-02-28', 'Bedtime 28 Feb 2028 → wake-up 29 Feb 2028 (following local day).'],
+    ['2028-02-29', 'Bedtime 29 Feb 2028 → wake-up 1 Mar 2028 (following local day).'],
+    ['2027-02-28', 'Bedtime 28 Feb 2027 → wake-up 1 Mar 2027 (following local day).'],
+    ['2026-03-08', 'Bedtime 8 Mar 2026 → wake-up 9 Mar 2026 (following local day).'],
+  ]) {
+    fields.date.value = date;
+    fields.date.listeners.input();
+    assert.equal(fields.description.textContent, expected);
+  }
+  for (const invalid of ['', '2027-02-29', 'not-a-date']) {
+    fields.date.value = invalid;
+    fields.date.listeners.input();
+    assert.equal(fields.description.textContent, 'Choose the local date on which this night begins.');
+  }
+});
+
+test('equal bedtime and wake-up are shown and saved as a next-day night', async () => {
+  const env = setup({ schedule: {
+    timezone: 'UTC', weekdays: ['22:00', null, null, null, null, null, null],
+    wakeups: ['22:00', null, null, null, null, null, null],
+    overrides: [{ date: '2026-12-07', mode: 'custom', time: '21:00', wakeup: '21:00' }],
+  } });
+  await tick();
+  const fields = env.elements.overrides.children[0].overrideFields;
+  assert.equal(fields.description.textContent, 'Bedtime 7 Dec 2026 → wake-up 8 Dec 2026 (following local day).');
+  await env.send();
+  assert.equal(events(env).at(-1), 'save_success');
+  const saved = JSON.parse(env.calls[1].options.body).schedule;
+  assert.equal(saved.weekdays[0], '22:00');
+  assert.equal(saved.wakeups[0], '22:00');
+  assert.deepEqual(saved.overrides, [{ date: '2026-12-07', mode: 'custom', time: '21:00', wakeup: '21:00' }]);
 });
 
 test('legacy schedules without weekly wake-ups do not infer missing override wake-ups', async () => {

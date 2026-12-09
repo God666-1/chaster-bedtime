@@ -28,22 +28,10 @@ function updateOverride(row) {
     description.textContent = 'Choose the local date on which this night begins.';
     return;
   }
-  const beginning = formatDate(start);
-  if (disabled.checked) {
-    description.textContent = `Night beginning ${beginning} (disabled).`;
-    return;
-  }
-  const weekly = dayInputs[(start.getUTCDay() + 6) % 7];
-  const bed = time.value || weekly.input.value;
-  const wake = wakeup.value || weekly.wakeup.value;
-  // Do not imply that a legacy missing value has been accepted from the week.
-  if (!legacyWarning.hidden || !bed || !wake || bed === wake) {
-    description.textContent = `Night beginning ${beginning}; wake-up date depends on the times.`;
-    return;
-  }
+  // Use UTC for calendar arithmetic so the selected time zone and DST cannot shift the dates.
   const end = new Date(start.getTime());
-  if (wake < bed) end.setUTCDate(end.getUTCDate() + 1);
-  description.textContent = `${beginning} → ${formatDate(end)} (local dates).`;
+  end.setUTCDate(end.getUTCDate() + 1);
+  description.textContent = `Bedtime ${formatDate(start)} → wake-up ${formatDate(end)} (following local day${disabled.checked ? '; disabled' : ''}).`;
 }
 function addOverride(entry = {}) {
   if (overrides.children.length >= 50) return;
@@ -55,6 +43,7 @@ function addOverride(entry = {}) {
   date.type = 'date'; date.required = true; date.value = entry.date || '';
   dateLabel.append(date);
   const description = document.createElement('p');
+  description.className = 'override-dates';
   description.setAttribute('aria-live', 'polite');
   const timeLabel = document.createElement('label');
   timeLabel.textContent = 'Bedtime (blank = weekly default) ';
@@ -62,7 +51,7 @@ function addOverride(entry = {}) {
   time.type = 'time'; time.value = entry.time || '';
   timeLabel.append(time);
   const wakeupLabel = document.createElement('label');
-  wakeupLabel.textContent = 'Wake-up (blank = weekly default) ';
+  wakeupLabel.textContent = 'Wake-up (following day; blank = weekly default) ';
   const wakeup = document.createElement('input');
   wakeup.type = 'time'; wakeup.value = entry.wakeup || '';
   wakeupLabel.append(wakeup);
@@ -85,11 +74,6 @@ function addOverride(entry = {}) {
   row.append(dateLabel, description, timeLabel, wakeupLabel, disabledLabel, legacyWarning, remove);
   overrides.append(row);
   updateOverride(row);
-}
-for (const { input, wakeup } of dayInputs) {
-  for (const field of [input, wakeup]) {
-    field.addEventListener('input', () => Array.from(overrides.children).forEach(updateOverride));
-  }
 }
 document.querySelector('#add').addEventListener('click', () => addOverride());
 document.querySelector('#generate-secret').addEventListener('click', () => {
