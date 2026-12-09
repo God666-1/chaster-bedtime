@@ -618,10 +618,18 @@ mod home_assistant {
             .route("/config/{token}", get(move |Path(token): Path<String>| {
                 let ciphertext = ciphertext.clone();
                 async move {
-                    let role = if token == "wearer" { "wearer" } else { "keyholder" };
-                    let user = if token == "wrong-user" { "other" } else if token == "wearer" { "wearer" } else { "holder" };
+                    let role = if matches!(token.as_str(), "wearer" | "wearer-denied") { "wearer" } else { "keyholder" };
+                    let user = if token == "wrong-user" { "other" } else if role == "wearer" { "wearer" } else { "holder" };
                     let id = if token == "pre" { Value::Null } else if token == "cross" { json!("two") } else { json!("one") };
                     Json(json!({"config":{"homeAssistantSecretEncrypted":ciphertext},"role":role,"user":user,"extensionSlug":"bedtime","sessionId":id}))
+                }
+            }).put(|Path(token): Path<String>, Json(body): Json<Value>| async move {
+                assert_eq!(body["config"]["punishmentDryRun"]["enabled"], true);
+                assert_eq!(body["config"]["punishmentDryRunSession"], "one");
+                match token.as_str() {
+                    "wearer" => StatusCode::OK,
+                    "wearer-denied" => StatusCode::FORBIDDEN,
+                    _ => panic!("unexpected configuration write"),
                 }
             }))
             .route("/sessions/{id}", get(|Path(id): Path<String>| async move {
@@ -647,8 +655,19 @@ mod home_assistant {
             serde_json::from_slice(&to_bytes(wearer.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(wearer["secret"], SECRET);
         assert_eq!(wearer["canManageSecret"], true);
-        assert_eq!(wearer["canManageDryRun"], false);
-        assert_eq!(post_json(&app, "/api/configuration/save", json!({"configurationToken":"wearer","schedule":schedule(false),"punishmentDryRun":{"enabled":false,"entities":[],"graceMinutes":0}})).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(wearer["canManageDryRun"], true);
+        for (token, expected) in [
+            ("wearer", StatusCode::NO_CONTENT),
+            ("wearer-denied", StatusCode::UNAUTHORIZED),
+            ("wrong-user", StatusCode::FORBIDDEN),
+            ("pre", StatusCode::FORBIDDEN),
+        ] {
+            let response = post_json(&app, "/api/configuration/save", json!({
+                "configurationToken":token,"schedule":schedule(false),
+                "punishmentDryRun":{"enabled":true,"entities":["light.test"],"graceMinutes":0,"once":{"type":"addTime","minutes":5}}
+            })).await;
+            assert_eq!(response.status(), expected, "{token}");
+        }
 
         let other = post_json(
             &app,

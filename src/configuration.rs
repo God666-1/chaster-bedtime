@@ -357,8 +357,9 @@ async fn fetch_config(chaster: &Chaster, token: &str) -> Result<ConfigContext, S
                 config: config.clone(),
                 session_id,
                 can_manage_secret,
-                can_manage_dry_run: can_manage_secret
-                    && value["role"].as_str() == Some("keyholder"),
+                // Both verified participants can use the dry-run form. Chaster
+                // handles whether their configuration changes can be saved.
+                can_manage_dry_run: can_manage_secret,
             })
         }
         StatusCode::BAD_REQUEST
