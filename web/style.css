@@ -32,23 +32,189 @@ h1 {
   padding: 0.75rem 1rem;
 }
 
-.override {
+.configuration {
+  padding: clamp(0.75rem, 3vw, 2rem);
+  overflow-wrap: anywhere;
+}
+
+.configuration main {
+  max-width: 42rem;
+}
+
+.configuration [hidden] {
+  display: none !important;
+}
+
+.configuration #status:empty {
+  margin: 0;
+}
+
+.configuration form {
+  display: grid;
+  gap: 1rem;
+  margin-block-start: 1rem;
+}
+
+.configuration fieldset,
+.config-card {
+  min-inline-size: 0;
+  margin: 0;
+}
+
+.config-card,
+.override,
+.cadence {
   border: 1px solid GrayText;
   border-radius: 0.65rem;
-  margin: 1rem 0;
-  padding: 0.75rem 1rem;
+  padding: clamp(0.75rem, 2vw, 1.25rem);
 }
 
-.override label {
-  display: block;
-  margin: 0.5rem 0;
+.config-card h2,
+.config-card > legend {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 700;
 }
 
-.override p {
-  margin: 0.5rem 0;
+.config-card legend {
+  max-inline-size: 100%;
+  padding-inline: 0.25rem;
+}
+
+.config-card p {
+  margin: 0.5rem 0 0.75rem;
+}
+
+.field-grid,
+.weekday-row {
+  display: grid;
+  align-items: end;
+  column-gap: 0.75rem;
+  row-gap: 0.5rem;
+}
+
+.field-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+}
+
+.field {
+  display: grid;
+  gap: 0.25rem;
+  min-inline-size: 0;
+  font-weight: 600;
+}
+
+.configuration :is(button, input, select) {
+  font: inherit;
+}
+
+.configuration :is(button, .field input, .field select) {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  min-block-size: 2.5rem;
+  padding: 0.35rem 0.5rem;
+}
+
+.configuration .field :is(input, select) {
+  inline-size: 100%;
+  font-weight: 400;
+}
+
+.configuration :is(button, input, select):focus-visible {
+  outline: 2px solid Highlight;
+  outline-offset: 2px;
+}
+
+.check-field {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.45rem;
+  align-items: start;
+  font-weight: 600;
+}
+
+.check-field input {
+  margin: 0.3em 0 0;
+}
+
+.weekday-row {
+  border-block-start: 1px solid GrayText;
+  padding-block: 0.5rem;
+}
+
+.weekday-name {
+  font-weight: 700;
+}
+
+@media (min-width: 20rem) {
+  .weekday-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .weekday-name {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (min-width: 34rem) {
+  .weekday-row {
+    grid-template-columns: minmax(6rem, 0.8fr) repeat(2, minmax(0, 1fr));
+    align-items: center;
+  }
+
+  .weekday-name {
+    grid-column: auto;
+  }
+}
+
+.override {
+  margin-block: 0.75rem;
+}
+
+.override .check-field,
+.override button,
+#generate-secret {
+  margin-block-start: 0.75rem;
 }
 
 .override-dates,
 .override-warning {
   font-weight: 600;
+}
+
+.mode-warning {
+  border-inline-start: 0.25rem solid GrayText;
+  padding: 0.4rem 0.75rem;
+}
+
+.punishment-settings {
+  border: 0;
+  padding: 0;
+}
+
+.punishment-settings > legend,
+.cadence legend {
+  font-weight: 700;
+}
+
+.cadence-grid {
+  align-items: stretch;
+  margin-block-start: 0.75rem;
+}
+
+.cadence-settings {
+  display: grid;
+  gap: 0.5rem;
+  margin-block-start: 0.5rem;
+}
+
+.cadence-settings .field-help {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+#secret-unavailable,
+.save-help {
+  margin: 0;
 }

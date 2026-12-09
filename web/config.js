@@ -1,17 +1,29 @@
 'use strict';
 const status = document.querySelector('#status');
 const form = document.querySelector('#schedule');
-const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-const dayInputs = days.map(day => {
+function field(text, input) {
   const label = document.createElement('label');
-  label.textContent = `${day} `;
+  label.className = 'field';
+  label.textContent = text;
+  label.append(input);
+  return label;
+}
+const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const weekdays = document.querySelector('#weekdays');
+const dayInputs = days.map(day => {
+  const row = document.createElement('div');
+  row.className = 'weekday-row';
+  const dayLabel = document.createElement('span');
+  dayLabel.className = 'weekday-name';
+  dayLabel.textContent = day;
   const input = document.createElement('input');
   input.type = 'time';
+  input.setAttribute('aria-label', `${day} bedtime`);
   const wakeup = document.createElement('input');
   wakeup.type = 'time';
   wakeup.setAttribute('aria-label', `${day} wake-up`);
-  label.append(input, document.createTextNode(' Wake-up '), wakeup);
-  document.querySelector('#weekdays').append(label, document.createElement('br'));
+  row.append(dayLabel, field('Bedtime', input), field('Wake-up', wakeup));
+  weekdays.append(row);
   return { input, wakeup };
 });
 const overrides = document.querySelector('#overrides');
@@ -37,25 +49,20 @@ function addOverride(entry = {}) {
   if (overrides.children.length >= 50) return;
   const row = document.createElement('div');
   row.className = 'override';
-  const dateLabel = document.createElement('label');
-  dateLabel.textContent = 'Night begins (local date) ';
   const date = document.createElement('input');
   date.type = 'date'; date.required = true; date.value = entry.date || '';
-  dateLabel.append(date);
   const description = document.createElement('p');
   description.className = 'override-dates';
   description.setAttribute('aria-live', 'polite');
-  const timeLabel = document.createElement('label');
-  timeLabel.textContent = 'Bedtime (blank = weekly default) ';
   const time = document.createElement('input');
   time.type = 'time'; time.value = entry.time || '';
-  timeLabel.append(time);
-  const wakeupLabel = document.createElement('label');
-  wakeupLabel.textContent = 'Wake-up (following day; blank = weekly default) ';
   const wakeup = document.createElement('input');
   wakeup.type = 'time'; wakeup.value = entry.wakeup || '';
-  wakeupLabel.append(wakeup);
+  const times = document.createElement('div');
+  times.className = 'field-grid';
+  times.append(field('Bedtime (blank = weekly default)', time), field('Wake-up (following day; blank = weekly default)', wakeup));
   const disabledLabel = document.createElement('label');
+  disabledLabel.className = 'check-field';
   const disabled = document.createElement('input');
   disabled.type = 'checkbox';
   disabled.checked = entry.mode === 'disabled' || (entry.mode == null && !entry.time && !entry.wakeup && !!entry.date);
@@ -71,11 +78,12 @@ function addOverride(entry = {}) {
   row.overrideFields = { date, time, wakeup, disabled, description, legacyWarning, legacyMissing };
   for (const input of [date, time, wakeup]) input.addEventListener('input', () => updateOverride(row));
   disabled.addEventListener('change', () => updateOverride(row));
-  row.append(dateLabel, description, timeLabel, wakeupLabel, disabledLabel, legacyWarning, remove);
+  row.append(field('Night begins (local date)', date), description, times, disabledLabel, legacyWarning, remove);
   overrides.append(row);
   updateOverride(row);
+  return date;
 }
-document.querySelector('#add').addEventListener('click', () => addOverride());
+document.querySelector('#add').addEventListener('click', () => addOverride()?.focus());
 document.querySelector('#generate-secret').addEventListener('click', () => {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
@@ -95,43 +103,76 @@ function finishSave(event, text) {
   status.textContent = text;
   if (!send(event)) status.textContent += ' Could not notify Chaster; reopen this page to check the schedule.';
 }
-const dryField = name => document.querySelector(`#dry-${name}`);
-function loadDryRun(allowed, policy) {
-  const section = document.querySelector('#dry-run');
-  if (!section || !allowed) return;
-  section.hidden = false;
-  section.disabled = false;
-  if (!policy) return;
-  dryField('enabled').checked = policy.enabled;
-  dryField('entities').value = policy.entities.join(', ');
-  dryField('grace').value = policy.graceMinutes;
-  dryField('once').checked = !!policy.once;
-  dryField('repeat').checked = !!policy.repeat;
-  if (policy.once) dryField('once-minutes').value = policy.once.minutes;
-  if (policy.repeat) {
-    dryField('interval').value = policy.repeat.intervalMinutes;
-    dryField('repeat-minutes').value = policy.repeat.action.minutes;
+const punishmentSection = document.querySelector('#punishments');
+const punishmentField = name => document.querySelector(`#punishment-${name}`);
+const cadences = ['once', 'repeat'];
+let savedPunishmentPolicy;
+
+function updatePunishmentFields() {
+  const enabled = punishmentField('enabled').checked;
+  const settings = punishmentField('settings');
+  settings.hidden = settings.disabled = !enabled;
+  for (const cadence of cadences) {
+    const active = enabled && punishmentField(cadence).checked;
+    const action = punishmentField(`${cadence}-action`);
+    const addTime = active && action.value === 'addTime';
+    punishmentField(`${cadence}-settings`).hidden = action.disabled = !active;
+    punishmentField(`${cadence}-amount`).hidden = punishmentField(`${cadence}-minutes`).disabled = !addTime;
+    if (cadence === 'repeat') punishmentField('interval').disabled = !active;
   }
 }
-function readDryRun() {
-  const section = document.querySelector('#dry-run');
-  if (!section || section.hidden) return undefined;
-  const action = name => ({ type: 'addTime', minutes: Number(dryField(`${name}-minutes`).value) });
+punishmentField('enabled').addEventListener('change', updatePunishmentFields);
+for (const cadence of cadences) {
+  punishmentField(cadence).addEventListener('change', updatePunishmentFields);
+  punishmentField(`${cadence}-action`).addEventListener('change', updatePunishmentFields);
+}
+
+function loadPunishments(allowed, policy) {
+  if (!allowed) return;
+  punishmentSection.hidden = punishmentSection.disabled = false;
+  savedPunishmentPolicy = policy;
+  punishmentField('enabled').checked = policy?.enabled === true;
+  if (policy) {
+    punishmentField('entities').value = policy.entities.join(', ');
+    punishmentField('grace').value = policy.graceMinutes;
+    const loadAction = (cadence, action) => {
+      punishmentField(cadence).checked = !!action;
+      if (!action) return;
+      punishmentField(`${cadence}-action`).value = action.type;
+      if (action.type === 'addTime') punishmentField(`${cadence}-minutes`).value = action.minutes;
+    };
+    loadAction('once', policy.once);
+    loadAction('repeat', policy.repeat?.action);
+    if (policy.repeat) punishmentField('interval').value = policy.repeat.intervalMinutes;
+  }
+  updatePunishmentFields();
+}
+function readPunishments() {
+  if (punishmentSection.hidden) return undefined;
+  if (!punishmentField('enabled').checked) {
+    // Allow turning actions off even if the visible settings were edited to invalid values.
+    const { entities = [], graceMinutes = Number(punishmentField('grace').defaultValue), once = null, repeat = null } = savedPunishmentPolicy ?? {};
+    return { enabled: false, entities, graceMinutes, once, repeat };
+  }
+  const readAction = cadence => {
+    const type = punishmentField(`${cadence}-action`).value;
+    return type === 'addTime' ? { type, minutes: Number(punishmentField(`${cadence}-minutes`).value) } : { type };
+  };
   return {
-    enabled: dryField('enabled').checked,
-    entities: dryField('entities').value.split(',').map(name => name.trim()).filter(Boolean),
-    graceMinutes: Number(dryField('grace').value),
-    once: dryField('once').checked ? action('once') : null,
-    repeat: dryField('repeat').checked ? { intervalMinutes: Number(dryField('interval').value), action: action('repeat') } : null,
+    enabled: true,
+    entities: punishmentField('entities').value.split(',').map(name => name.trim()).filter(Boolean),
+    graceMinutes: Number(punishmentField('grace').value),
+    once: punishmentField('once').checked ? readAction('once') : null,
+    repeat: punishmentField('repeat').checked ? { intervalMinutes: Number(punishmentField('interval').value), action: readAction('repeat') } : null,
   };
 }
-async function saveSchedule(schedule, secret, punishmentDryRun) {
+async function saveSchedule(schedule, secret, punishmentPolicy) {
   const controller = new AbortController();
   let timer;
   try {
     // The server can make four upstream requests, each with a five-second timeout.
     return await Promise.race([
-      fetch('/api/configuration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token, schedule, punishmentDryRun, ...(secret ? { secret } : {}) }), signal: controller.signal }),
+      fetch('/api/configuration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configurationToken: token, schedule, punishmentPolicy, ...(secret ? { secret } : {}) }), signal: controller.signal }),
       new Promise((_, reject) => {
         timer = setTimeout(() => {
           controller.abort();
@@ -156,8 +197,8 @@ async function init() {
       status.textContent = `Unable to load configuration (HTTP ${response.status}). Reopen this page from Chaster and try again.`;
       return;
     }
-    const { schedule, secret, canManageSecret, canManageDryRun, punishmentDryRun } = await response.json();
-    loadDryRun(canManageDryRun, punishmentDryRun);
+    const { schedule, secret, canManageSecret, canManagePunishments, punishmentPolicy } = await response.json();
+    loadPunishments(canManagePunishments, punishmentPolicy);
     document.querySelector('#secret-section').hidden = !canManageSecret;
     document.querySelector('#secret-unavailable').hidden = !!canManageSecret;
     document.querySelector('#secret').value = secret || '';
@@ -218,16 +259,23 @@ window.addEventListener('message', async e => {
         return { date: date.value, mode: disabled.checked ? 'disabled' : 'custom', time: disabled.checked ? null : time.value || null, wakeup: disabled.checked ? null : wakeup.value || null };
       }),
     };
-    const dryRun = readDryRun();
-    if (dryRun?.enabled && (!dryRun.entities.length || (!dryRun.once && !dryRun.repeat))) {
-      finishSave('save_failed', 'Dry run needs at least one light and one cadence.');
+    const punishmentPolicy = readPunishments();
+    if (punishmentPolicy?.enabled && !punishmentPolicy.entities.length) {
+      finishSave('save_failed', 'Enable real lock actions only after listing at least one light entity.');
+      punishmentField('entities').focus();
       return;
     }
-    const response = await saveSchedule(schedule, document.querySelector('#secret').value, dryRun);
+    if (punishmentPolicy?.enabled && !punishmentPolicy.once && !punishmentPolicy.repeat) {
+      finishSave('save_failed', 'Select at least one punishment cadence: once per night or repeat.');
+      punishmentField('once').focus();
+      return;
+    }
+    const response = await saveSchedule(schedule, document.querySelector('#secret').value, punishmentPolicy);
     if (response.ok) {
+      savedPunishmentPolicy = punishmentPolicy;
       finishSave('save_success', 'Saved.');
     } else if (response.status === 400 || response.status === 413 || response.status === 422) {
-      finishSave('save_failed', 'The schedule was rejected. Check the time zone, dates and times, then try again.');
+      finishSave('save_failed', 'The schedule was rejected. Check the time zone, dates, times and any punishment settings, then try again.');
     } else {
       saveUncertain = true;
       finishSave('save_failed', 'Could not confirm the save. It may have succeeded; reopen this page to check the saved schedule before trying again.');

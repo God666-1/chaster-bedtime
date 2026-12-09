@@ -12,11 +12,14 @@ const html = fs.readFileSync(path.join(__dirname, '../web/config.html'), 'utf8')
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const response = (status, body = {}) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 
-function setup({ schedule = null, secret = null, canManageSecret = false, zone = 'Europe/Berlin', referrer = 'https://chaster.app/config', post, load, save } = {}) {
+function setup({ schedule = null, secret = null, canManageSecret = false, canManagePunishments = false, punishmentPolicy = null, zone = 'Europe/Berlin', referrer = 'https://chaster.app/config', post, load, save } = {}) {
   const elements = {};
   function element() {
+    let value = '';
     return {
-      children: [], value: '', textContent: '', hidden: false, listeners: {}, attributes: {},
+      children: [], textContent: '', hidden: false, listeners: {}, attributes: {},
+      get value() { return value; },
+      set value(next) { value = String(next); },
       append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } },
       setAttribute(name, value) { this.attributes[name] = value; },
       addEventListener(type, callback) { this.listeners[type] = callback; },
@@ -25,12 +28,20 @@ function setup({ schedule = null, secret = null, canManageSecret = false, zone =
       remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); },
     };
   }
-  for (const id of ['status', 'schedule', 'weekdays', 'overrides', 'add', 'timezone', 'secret-section', 'secret-unavailable', 'secret', 'generate-secret']) {
-    const tag = html.match(new RegExp(`<[^>]+\\bid="${id}"[^>]*>`));
+  for (const id of [
+    'status', 'schedule', 'weekdays', 'overrides', 'add', 'timezone',
+    'secret-section', 'secret-unavailable', 'secret', 'generate-secret',
+    'punishments', 'punishment-enabled', 'punishment-settings', 'punishment-warning',
+    'punishment-entities', 'punishment-grace', 'punishment-interval',
+    ...['once', 'repeat'].flatMap(cadence => ['', '-settings', '-action', '-amount', '-minutes'].map(suffix => `punishment-${cadence}${suffix}`)),
+  ]) {
+    const tag = html.match(new RegExp(`<([\\w-]+)\\b[^>]*\\bid="${id}"[^>]*>`));
     assert.ok(tag, `Missing #${id} in config.html`);
-    elements[id] = element();
-    elements[id].hidden = /\bhidden\b/.test(tag[0]);
-    elements[id].readOnly = /\breadonly\b/.test(tag[0]);
+    const node = elements[id] = element();
+    for (const attr of ['hidden', 'disabled', 'checked']) node[attr] = new RegExp(`\\s${attr}(?=\\s|>)`).test(tag[0]);
+    node.readOnly = /\breadonly\b/.test(tag[0]);
+    const valueTag = tag[1] === 'select' ? html.slice(tag.index + tag[0].length).match(/^\s*<option\b[^>]*>/)?.[0] : tag[0];
+    node.value = node.defaultValue = valueTag?.match(/\bvalue="([^"]*)"/)?.[1] ?? '';
   }
   const messages = [];
   const calls = [];
@@ -53,7 +64,7 @@ function setup({ schedule = null, secret = null, canManageSecret = false, zone =
     clearTimeout(id) { timers.delete(id); },
     fetch(url, options) {
       calls.push({ url, options });
-      if (url.endsWith('/load')) return load ? load(options) : Promise.resolve(response(200, { schedule, secret, canManageSecret }));
+      if (url.endsWith('/load')) return load ? load(options) : Promise.resolve(response(200, { schedule, secret, canManageSecret, canManagePunishments, punishmentPolicy }));
       return save ? save(options) : Promise.resolve(response(204));
     },
   };
@@ -63,6 +74,13 @@ function setup({ schedule = null, secret = null, canManageSecret = false, zone =
 }
 
 const events = env => env.messages.map(item => item.message.event);
+const weeklyInput = (env, day, label) => env.elements.weekdays.children[day].children.find(child => child.textContent === label).children[0];
+const punishmentInput = (env, name) => env.elements[`punishment-${name}`];
+function changePunishment(env, name, property, value) {
+  const input = punishmentInput(env, name);
+  input[property] = value;
+  input.listeners.change();
+}
 
 test('suggests an editable browser zone only for a new schedule', async () => {
   const env = setup();
@@ -129,6 +147,113 @@ test('running-session keyholder can load and rotate a secret', async () => {
   assert.equal(JSON.stringify(env.messages).includes(generated), false);
 });
 
+test('a previously enabled legacy policy is ignored and does not become live on save', async () => {
+  const punishmentDryRun = {
+    enabled: true, entities: ['light.bedroom'], graceMinutes: 3,
+    once: { type: 'addTime', minutes: 20 }, repeat: null,
+  };
+  const env = setup({ load: async () => response(200, { schedule: null, canManagePunishments: true, punishmentDryRun }) });
+  await tick();
+  assert.equal(env.elements.punishments.hidden, false);
+  assert.equal(punishmentInput(env, 'enabled').checked, false);
+  assert.equal(punishmentInput(env, 'settings').hidden, true);
+  assert.equal(punishmentInput(env, 'settings').disabled, true);
+  assert.equal(punishmentInput(env, 'entities').value, '');
+  assert.equal(punishmentInput(env, 'once').checked, false);
+  await env.send();
+  const body = JSON.parse(env.calls[1].options.body);
+  assert.equal('punishmentDryRun' in body, false);
+  assert.deepEqual(body.punishmentPolicy, { enabled: false, entities: [], graceMinutes: 5, once: null, repeat: null });
+  assert.equal(events(env).at(-1), 'save_success');
+});
+
+test('punishment settings stay hidden and are omitted without permission', async () => {
+  const env = setup({ load: async () => response(200, { schedule: null, canManageDryRun: true }) });
+  await tick();
+  assert.equal(env.elements.punishments.hidden, true);
+  assert.equal(env.elements.punishments.disabled, true);
+  await env.send();
+  assert.equal('punishmentPolicy' in JSON.parse(env.calls[1].options.body), false);
+});
+
+test('explicitly enabling real actions requires at least one light and one cadence', async () => {
+  const env = setup({ canManagePunishments: true });
+  await tick();
+  const enabledTag = html.match(/<input\b[^>]*\bid="punishment-enabled"[^>]*>/)?.[0];
+  assert.match(enabledTag, /type="checkbox"/);
+  assert.match(enabledTag, /aria-describedby="punishment-warning"/);
+  assert.match(html, /change the actual lock[\s\S]*never reversed automatically; a keyholder must undo them manually/);
+  changePunishment(env, 'enabled', 'checked', true);
+  assert.equal(punishmentInput(env, 'settings').hidden, false);
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  assert.match(env.elements.status.textContent, /at least one light entity/);
+  assert.equal(punishmentInput(env, 'entities').focused, true);
+  punishmentInput(env, 'entities').value = ' light.bedroom, , light.hall ';
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  assert.match(env.elements.status.textContent, /at least one punishment cadence/);
+  assert.equal(punishmentInput(env, 'once').focused, true);
+  changePunishment(env, 'once', 'checked', true);
+  assert.equal(punishmentInput(env, 'once-minutes').disabled, false);
+  changePunishment(env, 'once-action', 'value', 'freeze');
+  assert.equal(punishmentInput(env, 'once-amount').hidden, true);
+  assert.equal(punishmentInput(env, 'once-minutes').disabled, true);
+  assert.equal(punishmentInput(env, 'interval').disabled, true);
+  await env.send();
+  assert.deepEqual(JSON.parse(env.calls[1].options.body).punishmentPolicy, {
+    enabled: true, entities: ['light.bedroom', 'light.hall'], graceMinutes: 5,
+    once: { type: 'freeze' }, repeat: null,
+  });
+  assert.equal(events(env).at(-1), 'save_success');
+});
+
+test('each punishment action round-trips independently for both cadences', async () => {
+  const actions = [{ type: 'addTime', minutes: 7 }, { type: 'freeze' }, { type: 'hideTimer' }];
+  for (const [index, once] of actions.entries()) {
+    const repeat = actions[(index + 1) % actions.length];
+    const punishmentPolicy = {
+      enabled: true, entities: ['light.bedroom', 'light.hall'], graceMinutes: 0,
+      once, repeat: { intervalMinutes: 15, action: repeat },
+    };
+    const env = setup({ canManagePunishments: true, punishmentPolicy });
+    await tick();
+    assert.equal(punishmentInput(env, 'enabled').checked, true);
+    assert.equal(punishmentInput(env, 'interval').value, '15');
+    assert.equal(punishmentInput(env, 'interval').disabled, false);
+    for (const [cadence, action] of [['once', once], ['repeat', repeat]]) {
+      assert.equal(punishmentInput(env, cadence).checked, true);
+      assert.equal(punishmentInput(env, `${cadence}-action`).value, action.type);
+      assert.equal(punishmentInput(env, `${cadence}-settings`).hidden, false);
+      assert.equal(punishmentInput(env, `${cadence}-amount`).hidden, action.type !== 'addTime');
+      assert.equal(punishmentInput(env, `${cadence}-minutes`).disabled, action.type !== 'addTime');
+    }
+    await env.send();
+    assert.deepEqual(JSON.parse(env.calls[1].options.body).punishmentPolicy, punishmentPolicy);
+    assert.equal(events(env).at(-1), 'save_success');
+  }
+});
+
+test('turning actions off saves the disabled policy without saving unvalidated edits', async () => {
+  const punishmentPolicy = {
+    enabled: true, entities: ['light.bedroom'], graceMinutes: 3,
+    once: null, repeat: { intervalMinutes: 15, action: { type: 'hideTimer' } },
+  };
+  const env = setup({ canManagePunishments: true, punishmentPolicy });
+  await tick();
+  punishmentInput(env, 'interval').value = '';
+  changePunishment(env, 'enabled', 'checked', false);
+  assert.equal(punishmentInput(env, 'settings').hidden, true);
+  assert.equal(punishmentInput(env, 'interval').disabled, true);
+  await env.send();
+  const saved = JSON.parse(env.calls[1].options.body).punishmentPolicy;
+  assert.deepEqual(saved, { ...punishmentPolicy, enabled: false });
+  const reopened = setup({ canManagePunishments: true, punishmentPolicy: saved });
+  await tick();
+  assert.equal(punishmentInput(reopened, 'enabled').checked, false);
+  assert.equal(punishmentInput(reopened, 'settings').hidden, true);
+});
+
 test('wake-ups and overrides load, serialize and permit correction after rejection', async () => {
   const schedule = {
     timezone: 'Europe/Berlin',
@@ -142,11 +267,13 @@ test('wake-ups and overrides load, serialize and permit correction after rejecti
     return Promise.resolve(response(submitted.weekdays.every((bed, i) => validPair(bed, submitted.wakeups[i])) ? 204 : 400));
   } });
   await tick();
-  const monday = env.elements.weekdays.children[0].children;
+  const bedtime = weeklyInput(env, 0, 'Bedtime');
+  const wakeup = weeklyInput(env, 0, 'Wake-up');
   const [first, second] = env.elements.overrides.children;
-  assert.equal(monday[0].value, '22:00');
-  assert.equal(monday[2].value, '07:00');
-  assert.equal(monday[2].attributes['aria-label'], 'Monday wake-up');
+  assert.equal(bedtime.value, '22:00');
+  assert.equal(bedtime.attributes['aria-label'], 'Monday bedtime');
+  assert.equal(wakeup.value, '07:00');
+  assert.equal(wakeup.attributes['aria-label'], 'Monday wake-up');
   assert.equal(first.overrideFields.wakeup.value, '08:00');
   assert.equal(second.overrideFields.disabled.checked, true);
   second.children.at(-1).listeners.click();
@@ -154,14 +281,14 @@ test('wake-ups and overrides load, serialize and permit correction after rejecti
   const added = env.elements.overrides.children[1].overrideFields;
   added.date.value = '2026-12-11';
   added.time.value = '21:30';
-  monday[2].value = '';
+  wakeup.value = '';
   await env.send();
   assert.equal(events(env).at(-1), 'save_failed');
   assert.match(env.elements.status.textContent, /schedule was rejected/);
   const rejected = JSON.parse(env.calls[1].options.body);
   assert.equal(rejected.schedule.wakeups[0], null);
   assert.deepEqual(rejected.schedule.overrides[1], { date: '2026-12-11', mode: 'custom', time: '21:30', wakeup: null });
-  monday[2].value = '06:30';
+  wakeup.value = '06:30';
   added.wakeup.value = '06:00';
   await env.send();
   assert.equal(env.calls.length, 3);
@@ -277,7 +404,8 @@ test('override dates always span to the following local day', async () => {
   assert.equal(fields.disabled.checked, false);
   assert.equal(fields.description.className, 'override-dates');
   assert.equal(fields.description.attributes['aria-live'], 'polite');
-  assert.match(row.children[3].textContent, /Wake-up \(following day/);
+  assert.match(fields.wakeup.parent.textContent, /Wake-up \(following day/);
+  assert.equal(fields.date.focused, true);
   assert.match(html, /Wake-up is always on the following local day/);
   assert.match(html, /Equal times mean a 24-hour night/);
   assert.match(fields.description.textContent, /Choose the local date/);
@@ -336,7 +464,7 @@ test('legacy schedules without weekly wake-ups do not infer missing override wak
     overrides: [{ date: '2026-12-07', time: '23:00' }],
   } });
   await tick();
-  assert.equal(env.elements.weekdays.children[0].children[2].value, '');
+  assert.equal(weeklyInput(env, 0, 'Wake-up').value, '');
   assert.equal(env.elements.overrides.children[0].overrideFields.wakeup.value, '');
   await env.send();
   assert.equal(env.calls.length, 1);
