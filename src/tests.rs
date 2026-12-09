@@ -202,3 +202,397 @@ async fn configuration_roundtrip_uses_wrapped_body_and_hides_context() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     server.abort();
 }
+
+// Partial fixtures cover fields used by the prototype. Endpoint shapes were checked against
+// https://api.chaster.app/api-json; they are not full OpenAPI schema validation.
+mod home_assistant {
+    use super::*;
+    use axum::extract::{Path, State};
+    use chrono::{Duration, Utc};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    const SECRET: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER_SECRET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn schedule(night: bool) -> Value {
+        let now = Utc::now();
+        let start = now - Duration::hours(1);
+        let end = now + Duration::hours(1);
+        let overrides = if night {
+            vec![
+                json!({"date":start.format("%Y-%m-%d").to_string(), "time":start.format("%H:%M").to_string(), "wakeup":end.format("%H:%M").to_string()}),
+            ]
+        } else {
+            vec![]
+        };
+        json!({"timezone":"UTC","weekdays":[null,null,null,null,null,null,null],"wakeups":[null,null,null,null,null,null,null],"overrides":overrides})
+    }
+
+    #[derive(Clone)]
+    struct Mock(Arc<Mutex<Data>>);
+    struct Data {
+        configs: std::collections::HashMap<String, Value>,
+        searches: Vec<Value>,
+        gets: Vec<String>,
+        logs: Vec<(String, Value)>,
+        log_status: StatusCode,
+        pages: Option<Vec<Value>>,
+    }
+    impl Mock {
+        fn new() -> Self {
+            let encrypted = crypto::encrypt(&[7; 32], SECRET).unwrap();
+            let config = json!({"bedtime":schedule(true), "homeAssistantSecretEncrypted":encrypted, "other":42});
+            Self(Arc::new(Mutex::new(Data {
+                configs: [("one".into(), config.clone()), ("two".into(), config)].into(),
+                searches: vec![],
+                gets: vec![],
+                logs: vec![],
+                log_status: StatusCode::CREATED,
+                pages: None,
+            })))
+        }
+    }
+    fn auth(headers: &HeaderMap) {
+        assert_eq!(
+            headers.get(header::AUTHORIZATION).unwrap(),
+            "Bearer developer-test-token"
+        );
+    }
+    async fn search(
+        State(mock): State<Mock>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        auth(&headers);
+        assert_eq!(body["extensionSlug"], "bedtime");
+        assert_eq!(body["status"], "locked");
+        assert_eq!(body["limit"], 100);
+        let mut data = mock.0.lock().unwrap();
+        data.searches.push(body.clone());
+        if let Some(pages) = &data.pages {
+            let index = if body.get("paginationLastId").is_some() {
+                1
+            } else {
+                0
+            };
+            return Json(pages[index.min(pages.len() - 1)].clone());
+        }
+        Json(
+            json!({"results":[{"sessionId":"one","lock":{"_id":"one"}},{"sessionId":"two","lock":{"_id":"two"}}],"hasMore":false}),
+        )
+    }
+    async fn session(
+        State(mock): State<Mock>,
+        Path(id): Path<String>,
+        headers: HeaderMap,
+    ) -> Json<Value> {
+        auth(&headers);
+        let mut data = mock.0.lock().unwrap();
+        data.gets.push(id.clone());
+        Json(
+            json!({"session":{"sessionId":id,"slug":"bedtime","lock":{"_id":id,"status":"locked"},"config":data.configs[&id]}}),
+        )
+    }
+    async fn log(
+        State(mock): State<Mock>,
+        Path(id): Path<String>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> StatusCode {
+        auth(&headers);
+        assert_eq!(
+            body,
+            json!({"title":"bedtime violated","description":"Light turned on during nighttime.","role":"extension"})
+        );
+        let mut data = mock.0.lock().unwrap();
+        data.logs.push((id, body));
+        data.log_status
+    }
+    async fn config_get(State(mock): State<Mock>, headers: HeaderMap) -> Json<Value> {
+        auth(&headers);
+        Json(json!({"config":mock.0.lock().unwrap().configs["one"],"user":"private"}))
+    }
+    async fn config_put(
+        State(mock): State<Mock>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> StatusCode {
+        auth(&headers);
+        assert_eq!(body.as_object().unwrap().len(), 1);
+        mock.0
+            .lock()
+            .unwrap()
+            .configs
+            .insert("one".into(), body["config"].clone());
+        StatusCode::OK
+    }
+    async fn setup() -> (Router, Mock, tokio::task::JoinHandle<()>) {
+        let mock = Mock::new();
+        let router = Router::new()
+            .route("/sessions/search", post(search))
+            .route("/sessions/{id}", get(session))
+            .route("/sessions/{id}/logs/custom", post(log))
+            .route("/config/{token}", get(config_get).put(config_put))
+            .with_state(mock.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut chaster = state(
+            Url::parse(&format!("{base}/config/")).unwrap(),
+            Some("developer-test-token".into()),
+        );
+        chaster.extension_sessions_url = Url::parse(&format!("{base}/sessions/")).unwrap();
+        (app(chaster), mock, server)
+    }
+    async fn post_json(app: &Router, path: &str, body: Value) -> Response {
+        app.clone()
+            .oneshot(
+                Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+    async fn event(
+        app: &Router,
+        lock: &str,
+        entity: &str,
+        state: &str,
+        secret: &str,
+    ) -> StatusCode {
+        post_json(
+            app,
+            "/api/lights",
+            json!({"lock_id":lock,"entity_id":entity,"new_state":state,"secret":secret}),
+        )
+        .await
+        .status()
+    }
+
+    #[test]
+    fn authenticated_encryption_rejects_corruption_and_wrong_keys() {
+        let first = crypto::encrypt(&[7; 32], SECRET).unwrap();
+        let second = crypto::encrypt(&[7; 32], SECRET).unwrap();
+        assert_ne!(first, second);
+        assert!(!first.contains(SECRET));
+        assert_eq!(crypto::decrypt(&[7; 32], &first).as_deref(), Some(SECRET));
+        assert!(crypto::decrypt(&[8; 32], &first).is_none());
+        let mut tampered = first.into_bytes();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
+        assert!(crypto::decrypt(&[7; 32], std::str::from_utf8(&tampered).unwrap()).is_none());
+        assert!(crypto::decrypt(&[7; 32], "v2:00:00").is_none());
+        assert!(crypto::parse_key(&"ab".repeat(32)).is_some());
+        assert!(crypto::parse_key(&"AB".repeat(32)).is_none());
+    }
+
+    #[tokio::test]
+    async fn secret_configuration_save_load_and_public_view() {
+        let (app, mock, server) = setup().await;
+        let response = post_json(
+            &app,
+            "/api/configuration/save",
+            json!({"configurationToken":"token", "schedule":schedule(true), "secret":OTHER_SECRET}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let saved = mock.0.lock().unwrap().configs["one"].clone();
+        let encrypted = saved["homeAssistantSecretEncrypted"].as_str().unwrap();
+        assert!(!saved.to_string().contains(OTHER_SECRET));
+        assert_eq!(
+            crypto::decrypt(&[7; 32], encrypted).as_deref(),
+            Some(OTHER_SECRET)
+        );
+        assert_eq!(saved["other"], 42);
+        let response = post_json(
+            &app,
+            "/api/configuration/load",
+            json!({"configurationToken":"token"}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let loaded: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(loaded["secret"], OTHER_SECRET);
+        assert!(loaded.get("homeAssistantSecretEncrypted").is_none());
+        // The public main-token lookup must not expose either the ciphertext or secret.
+        let session_view = Router::new().route(
+            "/auth/{token}",
+            get(move || {
+                let saved = saved.clone();
+                async move { Json(json!({"role":"wearer","session":{"config":saved}})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/auth/", listener.local_addr().unwrap())).unwrap();
+        let auth_server =
+            tokio::spawn(async move { axum::serve(listener, session_view).await.unwrap() });
+        let response = lookup(
+            super::app(state(url, Some("developer-test-token".into()))),
+            r#"{"mainToken":"public"}"#,
+        )
+        .await;
+        let body = String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec())
+            .unwrap();
+        assert!(!body.contains(OTHER_SECRET));
+        assert!(!body.contains("homeAssistantSecretEncrypted"));
+        assert!(!body.contains("v1:"));
+        auth_server.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn events_fetch_fresh_config_and_isolate_locks_and_entities() {
+        let (app, mock, server) = setup().await;
+        assert_eq!(
+            event(&app, "one", "light.bedroom", "on", OTHER_SECRET).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(mock.0.lock().unwrap().logs.is_empty());
+        assert_eq!(
+            event(&app, "one", "light.bedroom", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            event(&app, "one", "light.bedroom", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            event(&app, "two", "light.bedroom", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            event(&app, "one", "light.other", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 3);
+        assert_eq!(
+            event(&app, "one", "light.bedroom", "off", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = schedule(false);
+        assert_eq!(
+            event(&app, "one", "light.bedroom", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 3);
+        assert_eq!(
+            event(&app, "one", "light.bedroom", "off", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = schedule(true);
+        assert_eq!(
+            event(&app, "one", "light.bedroom", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        let data = mock.0.lock().unwrap();
+        assert_eq!(data.logs.len(), 4);
+        assert_eq!(data.gets.len(), 9);
+        drop(data);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rotated_secret_and_invalid_schedules_fail_closed() {
+        let (app, mock, server) = setup().await;
+        let encrypted = crypto::encrypt(&[7; 32], OTHER_SECRET).unwrap();
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["homeAssistantSecretEncrypted"] =
+            json!(encrypted);
+        assert_eq!(
+            event(&app, "one", "light.a", "on", SECRET).await,
+            StatusCode::UNAUTHORIZED
+        );
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = json!({"timezone":"UTC","weekdays":[null,null,null,null,null,null,null],"overrides":[]});
+        assert_eq!(
+            event(&app, "one", "light.a", "on", OTHER_SECRET).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["homeAssistantSecretEncrypted"] =
+            json!("v1:bad:bad");
+        assert_eq!(
+            event(&app, "one", "light.a", "on", OTHER_SECRET).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(mock.0.lock().unwrap().logs.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_writes_retry_only_when_outcome_is_definite() {
+        let (app, mock, server) = setup().await;
+        mock.0.lock().unwrap().log_status = StatusCode::INTERNAL_SERVER_ERROR;
+        assert_eq!(
+            event(&app, "one", "light.a", "on", SECRET).await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            event(&app, "one", "light.a", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
+        mock.0.lock().unwrap().log_status = StatusCode::BAD_REQUEST;
+        assert_eq!(
+            event(&app, "one", "light.b", "on", SECRET).await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            event(&app, "one", "light.b", "on", SECRET).await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 3);
+        mock.0.lock().unwrap().log_status = StatusCode::REQUEST_TIMEOUT;
+        assert_eq!(
+            event(&app, "one", "light.c", "on", SECRET).await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            event(&app, "one", "light.c", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 4);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pagination_and_invalid_requests_fail_closed() {
+        let (app, mock, server) = setup().await;
+        mock.0.lock().unwrap().pages = Some(vec![
+            json!({"results":[{"paginationId":"cursor1","lock":{"_id":"other"}}],"hasMore":true}),
+            json!({"results":[{"sessionId":"one","lock":{"_id":"one"}}],"hasMore":false}),
+        ]);
+        assert_eq!(
+            event(&app, "one", "light.a", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            mock.0.lock().unwrap().searches[1]["paginationLastId"],
+            "cursor1"
+        );
+        mock.0.lock().unwrap().pages = Some(vec![
+            json!({"results":[{"paginationId":"same","lock":{"_id":"other"}}],"hasMore":true});
+            2
+        ]);
+        assert_eq!(
+            event(&app, "one", "light.b", "on", SECRET).await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            event(&app, "../one", "light.a", "on", SECRET).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            event(&app, "one", "switch.a", "on", SECRET).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            event(&app, "one", "light.a", "unknown", SECRET).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
+        server.abort();
+    }
+}
