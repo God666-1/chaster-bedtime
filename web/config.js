@@ -107,6 +107,199 @@ const punishmentSection = document.querySelector('#punishments');
 const punishmentField = name => document.querySelector(`#punishment-${name}`);
 const cadences = ['once', 'repeat'];
 let savedPunishmentPolicy;
+const limits = { actions: 3, logs: 5 };
+const actionNames = { addTime: 'Add lock time', freeze: 'Freeze lock', hideTimer: 'Hide timer', customLogs: 'Custom history logs' };
+
+function createLogEditor(updateActions, canAddLog) {
+  const editor = document.createElement('fieldset');
+  editor.className = 'custom-logs';
+  editor.hidden = editor.disabled = true;
+  const legend = document.createElement('legend');
+  legend.textContent = 'Custom history logs';
+  const guidance = document.createElement('p');
+  guidance.className = 'field-help';
+  guidance.textContent = 'Use single-line text without control characters or %USER%.';
+  const rows = document.createElement('div');
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.textContent = 'Add log';
+  editor.append(legend, guidance, rows, add);
+
+  function updateButtons() {
+    add.disabled = !canAddLog();
+    Array.from(rows.children).forEach((row, i) => {
+      row.logFields.legend.textContent = `Log ${i + 1}`;
+      row.logFields.remove.setAttribute('aria-label', `Remove log ${i + 1}`);
+      row.logFields.remove.disabled = rows.children.length <= 1;
+    });
+  }
+  function appendLog({ title: titleValue = '', description: descriptionValue = '' } = {}) {
+    const row = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    row.append(legend);
+    const title = document.createElement('input');
+    title.type = 'text';
+    title.required = true;
+    title.maxLength = 80;
+    title.value = titleValue;
+    const description = document.createElement('input');
+    description.type = 'text';
+    description.required = true;
+    description.maxLength = 200;
+    description.value = descriptionValue;
+    row.append(field('Title (up to 80 characters)', title), field('Description (up to 200 characters)', description));
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = 'Remove log';
+    remove.addEventListener('click', () => {
+      if (rows.children.length <= 1) return;
+      const index = Array.from(rows.children).indexOf(row);
+      row.remove();
+      updateActions();
+      rows.children[Math.min(index, rows.children.length - 1)].logFields.title.focus();
+    });
+    row.logFields = { legend, title, description, remove };
+    row.append(remove);
+    rows.append(row);
+    return title;
+  }
+  add.addEventListener('click', () => {
+    if (!canAddLog()) return;
+    appendLog().focus();
+    updateActions();
+  });
+  return {
+    editor,
+    updateButtons,
+    count: () => rows.children.length,
+    load(logs = [{}]) {
+      for (const log of logs) appendLog(log);
+    },
+    read() {
+      return Array.from(rows.children, ({ logFields: { title, description } }) => ({ title: title.value, description: description.value }));
+    },
+    invalidField() {
+      for (const { logFields: { title, description } } of rows.children) {
+        for (const [input, limit] of [[title, 80], [description, 200]]) {
+          if (!input.value.trim() || input.value.length > limit || /[\u0000-\u001f\u007f-\u009f]/.test(input.value) || input.value.includes('%USER%')) return input;
+        }
+      }
+    },
+  };
+}
+
+function createActionEditor(cadence) {
+  const container = punishmentField(`${cadence}-settings`);
+  const rows = document.createElement('div');
+  rows.className = 'action-list';
+  const help = document.createElement('p');
+  help.className = 'field-help';
+  help.id = `punishment-${cadence}-action-help`;
+  help.textContent = 'Actions run in the order shown. Add up to 3 actions and 5 history logs in total.';
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.textContent = 'Add action';
+  add.setAttribute('aria-describedby', help.id);
+  container.append(help, rows, add);
+  let active = false;
+  let sequence = false;
+  const actions = () => Array.from(rows.children, row => row.actionFields);
+  const logCount = () => actions().reduce((count, { select, logs }) => count + (select.value === 'customLogs' ? logs.count() : 0), 0);
+  const available = (type, current) => type === 'customLogs'
+    ? logCount() + (current ? current.logs.count() : 1) <= limits.logs
+    : !actions().some(action => action !== current && action.select.value === type);
+  function update() {
+    add.disabled = !active || rows.children.length >= limits.actions || !Object.keys(actionNames).some(type => available(type));
+    actions().forEach((action, i) => {
+      const { legend, select, amount, minutes, logs, remove } = action;
+      legend.textContent = `Action ${i + 1}`;
+      select.disabled = !active;
+      for (const option of select.children) option.disabled = option.value !== select.value && !available(option.value, action);
+      amount.hidden = minutes.disabled = !(active && select.value === 'addTime');
+      logs.editor.hidden = logs.editor.disabled = !(active && select.value === 'customLogs');
+      logs.updateButtons();
+      remove.hidden = rows.children.length <= 1;
+      remove.setAttribute('aria-label', `Remove action ${i + 1}`);
+    });
+  }
+  function appendAction(action = { type: 'addTime' }) {
+    const row = document.createElement('fieldset');
+    const legend = document.createElement('legend');
+    const label = document.createElement('label');
+    label.className = 'field';
+    label.textContent = 'Action type';
+    const select = document.createElement('select');
+    for (const [value, text] of Object.entries(actionNames)) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = text;
+      select.append(option);
+    }
+    select.value = action.type;
+    select.addEventListener('change', update);
+    label.append(select);
+    const amount = document.createElement('label');
+    amount.className = 'field';
+    amount.textContent = cadence === 'once' ? 'Time to add per night (minutes)' : 'Time to add per repeat (minutes)';
+    const minutes = document.createElement('input');
+    minutes.type = 'number';
+    minutes.min = '1';
+    minutes.max = '30';
+    minutes.required = true;
+    minutes.value = action.minutes ?? 5;
+    amount.append(minutes);
+    const logs = createLogEditor(update, () => active && logCount() < limits.logs);
+    logs.load(action.logs);
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = 'Remove action';
+    remove.addEventListener('click', () => {
+      if (rows.children.length <= 1) return;
+      const index = Array.from(rows.children).indexOf(row);
+      row.remove();
+      if (rows.children.length === 1) sequence = false;
+      update();
+      actions()[Math.min(index, rows.children.length - 1)].select.focus();
+    });
+    row.actionFields = { legend, select, amount, minutes, logs, remove };
+    row.append(legend, label, amount, logs.editor, remove);
+    rows.append(row);
+    return select;
+  }
+  add.addEventListener('click', () => {
+    if (add.disabled) return;
+    const type = Object.keys(actionNames).find(type => available(type));
+    appendAction({ type }).focus();
+    update();
+  });
+  appendAction();
+  return {
+    setActive(enabled) { active = enabled; update(); },
+    load(action) {
+      while (rows.children.length) rows.children[0].remove();
+      sequence = action.type === 'sequence';
+      (sequence ? action.actions : [action]).forEach(appendAction);
+    },
+    read() {
+      const list = actions().map(({ select, minutes, logs }) => {
+        const type = select.value;
+        if (type === 'customLogs') return { type, logs: logs.read() };
+        if (type === 'addTime') return { type, minutes: Number(minutes.value) };
+        return { type };
+      });
+      return sequence || list.length > 1 ? { type: 'sequence', actions: list } : list[0];
+    },
+    invalidLog() {
+      if (!active) return;
+      for (const { select, logs } of actions()) {
+        if (select.value !== 'customLogs') continue;
+        const input = logs.invalidField();
+        if (input) return input;
+      }
+    },
+  };
+}
+const actionEditors = Object.fromEntries(cadences.map(cadence => [cadence, createActionEditor(cadence)]));
 
 function updatePunishmentFields() {
   const enabled = punishmentField('enabled').checked;
@@ -114,17 +307,14 @@ function updatePunishmentFields() {
   settings.hidden = settings.disabled = !enabled;
   for (const cadence of cadences) {
     const active = enabled && punishmentField(cadence).checked;
-    const action = punishmentField(`${cadence}-action`);
-    const addTime = active && action.value === 'addTime';
-    punishmentField(`${cadence}-settings`).hidden = action.disabled = !active;
-    punishmentField(`${cadence}-amount`).hidden = punishmentField(`${cadence}-minutes`).disabled = !addTime;
+    punishmentField(`${cadence}-settings`).hidden = !active;
+    actionEditors[cadence].setActive(active);
     if (cadence === 'repeat') punishmentField('interval').disabled = !active;
   }
 }
 punishmentField('enabled').addEventListener('change', updatePunishmentFields);
 for (const cadence of cadences) {
   punishmentField(cadence).addEventListener('change', updatePunishmentFields);
-  punishmentField(`${cadence}-action`).addEventListener('change', updatePunishmentFields);
 }
 
 function loadPunishments(allowed, policy) {
@@ -137,9 +327,7 @@ function loadPunishments(allowed, policy) {
     punishmentField('grace').value = policy.graceMinutes;
     const loadAction = (cadence, action) => {
       punishmentField(cadence).checked = !!action;
-      if (!action) return;
-      punishmentField(`${cadence}-action`).value = action.type;
-      if (action.type === 'addTime') punishmentField(`${cadence}-minutes`).value = action.minutes;
+      if (action) actionEditors[cadence].load(action);
     };
     loadAction('once', policy.once);
     loadAction('repeat', policy.repeat?.action);
@@ -154,10 +342,7 @@ function readPunishments() {
     const { entities = [], graceMinutes = Number(punishmentField('grace').defaultValue), once = null, repeat = null } = savedPunishmentPolicy ?? {};
     return { enabled: false, entities, graceMinutes, once, repeat };
   }
-  const readAction = cadence => {
-    const type = punishmentField(`${cadence}-action`).value;
-    return type === 'addTime' ? { type, minutes: Number(punishmentField(`${cadence}-minutes`).value) } : { type };
-  };
+  const readAction = cadence => actionEditors[cadence].read();
   return {
     enabled: true,
     entities: punishmentField('entities').value.split(',').map(name => name.trim()).filter(Boolean),
@@ -243,6 +428,14 @@ window.addEventListener('message', async e => {
       if (!disabled.checked && legacyMissing && !(legacyMissing === 'wakeup' ? wakeup.value : time.value)) {
         finishSave('save_failed', `An older override is missing its ${legacyMissing === 'wakeup' ? 'wake-up' : 'bedtime'}. Enter it, or disable or remove the override before saving.`);
         (legacyMissing === 'wakeup' ? wakeup : time).focus();
+        return;
+      }
+    }
+    for (const actionEditor of Object.values(actionEditors)) {
+      const input = actionEditor.invalidLog();
+      if (input) {
+        finishSave('save_failed', 'Each custom history log needs a nonblank title (up to 80 characters) and description (up to 200 characters), without control characters or %USER%.');
+        input.focus();
         return;
       }
     }

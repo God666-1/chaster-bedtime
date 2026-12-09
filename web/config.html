@@ -32,8 +32,8 @@
 
       <fieldset id="punishments" class="config-card" hidden disabled>
         <legend>Bedtime punishment</legend>
-        <label class="check-field"><input type="checkbox" id="punishment-enabled" aria-describedby="punishment-warning" aria-controls="punishment-settings"> Enable real lock actions</label>
-        <p id="punishment-warning" class="mode-warning"><strong>These actions change the actual lock.</strong> Effects are never reversed automatically; a keyholder must undo them manually.</p>
+        <label class="check-field"><input type="checkbox" id="punishment-enabled" aria-describedby="punishment-warning" aria-controls="punishment-settings"> Enable punishment actions</label>
+        <p id="punishment-warning" class="mode-warning"><strong>Lock changes are never reversed automatically.</strong> A keyholder must undo them manually. Custom history logs do not directly modify the lock, but other extensions may be configured to react to them.</p>
         <fieldset id="punishment-settings" class="punishment-settings" hidden disabled>
           <legend>Action settings</legend>
           <p>Every listed light must send fresh state, including when it is off.</p>
@@ -49,18 +49,7 @@
             <fieldset class="cadence">
               <legend>Once per night</legend>
               <label class="check-field"><input type="checkbox" id="punishment-once"> Enable once per night after grace</label>
-              <div id="punishment-once-settings" class="cadence-settings" hidden>
-                <label class="field">Once-per-night action
-                  <select id="punishment-once-action" required disabled>
-                    <option value="addTime">Add lock time</option>
-                    <option value="freeze">Freeze lock</option>
-                    <option value="hideTimer">Hide timer</option>
-                  </select>
-                </label>
-                <label id="punishment-once-amount" class="field">Time to add per night (minutes)
-                  <input id="punishment-once-minutes" type="number" min="1" max="30" value="5" required disabled>
-                </label>
-              </div>
+              <div id="punishment-once-settings" class="cadence-settings" hidden></div>
             </fieldset>
             <fieldset class="cadence">
               <legend>Repeat</legend>
@@ -70,16 +59,6 @@
                   <input id="punishment-interval" type="number" min="15" max="1440" value="15" required disabled aria-describedby="punishment-interval-help">
                 </label>
                 <p id="punishment-interval-help" class="field-help">The first repeat follows grace plus one interval.</p>
-                <label class="field">Repeat action
-                  <select id="punishment-repeat-action" required disabled>
-                    <option value="addTime">Add lock time</option>
-                    <option value="freeze">Freeze lock</option>
-                    <option value="hideTimer">Hide timer</option>
-                  </select>
-                </label>
-                <label id="punishment-repeat-amount" class="field">Time to add per repeat (minutes)
-                  <input id="punishment-repeat-minutes" type="number" min="1" max="30" value="5" required disabled>
-                </label>
               </div>
             </fieldset>
           </div>

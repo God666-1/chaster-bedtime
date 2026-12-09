@@ -33,7 +33,7 @@ function setup({ schedule = null, secret = null, canManageSecret = false, canMan
     'secret-section', 'secret-unavailable', 'secret', 'generate-secret',
     'punishments', 'punishment-enabled', 'punishment-settings', 'punishment-warning',
     'punishment-entities', 'punishment-grace', 'punishment-interval',
-    ...['once', 'repeat'].flatMap(cadence => ['', '-settings', '-action', '-amount', '-minutes'].map(suffix => `punishment-${cadence}${suffix}`)),
+    ...['once', 'repeat'].flatMap(cadence => ['', '-settings'].map(suffix => `punishment-${cadence}${suffix}`)),
   ]) {
     const tag = html.match(new RegExp(`<([\\w-]+)\\b[^>]*\\bid="${id}"[^>]*>`));
     assert.ok(tag, `Missing #${id} in config.html`);
@@ -75,7 +75,13 @@ function setup({ schedule = null, secret = null, canManageSecret = false, canMan
 
 const events = env => env.messages.map(item => item.message.event);
 const weeklyInput = (env, day, label) => env.elements.weekdays.children[day].children.find(child => child.textContent === label).children[0];
-const punishmentInput = (env, name) => env.elements[`punishment-${name}`];
+const actionControls = (env, cadence) => env.elements[`punishment-${cadence}-settings`].children.slice(-3);
+const punishmentInput = (env, name) => {
+  const match = /^(once|repeat)-(action|amount|minutes)$/.exec(name);
+  if (!match) return env.elements[`punishment-${name}`];
+  const [, rows] = actionControls(env, match[1]);
+  return rows.children[0].actionFields[match[2] === 'action' ? 'select' : match[2]];
+};
 function changePunishment(env, name, property, value) {
   const input = punishmentInput(env, name);
   input[property] = value;
@@ -182,7 +188,8 @@ test('explicitly enabling real actions requires at least one light and one caden
   const enabledTag = html.match(/<input\b[^>]*\bid="punishment-enabled"[^>]*>/)?.[0];
   assert.match(enabledTag, /type="checkbox"/);
   assert.match(enabledTag, /aria-describedby="punishment-warning"/);
-  assert.match(html, /change the actual lock[\s\S]*never reversed automatically; a keyholder must undo them manually/);
+  assert.match(html, /Lock changes are never reversed automatically[\s\S]*keyholder must undo them manually/);
+  assert.match(html, /logs do not directly modify the lock[\s\S]*other extensions may be configured to react/);
   changePunishment(env, 'enabled', 'checked', true);
   assert.equal(punishmentInput(env, 'settings').hidden, false);
   await env.send();
@@ -585,6 +592,107 @@ test('notification failures are visible and do not leave saving stuck', async ()
   const failedCapabilities = setup({ post(message) { if (message.event === 'capabilities') throw new Error('postMessage failed'); } });
   await tick();
   assert.match(failedCapabilities.elements.status.textContent, /Could not notify Chaster/);
+});
+
+test('custom logs load and save independently, preserve text, and enforce row and field limits', async () => {
+  const log = { title: ' <img> ', description: 'description & text ' };
+  const action = { type: 'customLogs', logs: [log] };
+  const env = setup({ canManagePunishments: true, punishmentPolicy: {
+    enabled: true, entities: ['light.bedroom'], graceMinutes: 5,
+    once: action, repeat: { intervalMinutes: 15, action },
+  } });
+  await tick();
+  const [, actions] = actionControls(env, 'once');
+  const { editor } = actions.children[0].actionFields.logs;
+  const [, , rows, add] = editor.children;
+  const original = rows.children[0].logFields;
+  assert.equal(original.title.value, log.title);
+  assert.equal(original.remove.disabled, true);
+  for (let i = 0; i < 5; i++) add.listeners.click();
+  assert.equal(rows.children.length, 5);
+  assert.equal(add.disabled, true);
+  while (rows.children.length > 2) rows.children.at(-1).logFields.remove.listeners.click();
+  const extra = rows.children[1].logFields;
+  extra.title.value = '  ';
+  extra.description.value = 'description';
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  assert.equal(extra.title.focused, true);
+  extra.title.value = 't'.repeat(81);
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  extra.title.value = 't'.repeat(80);
+  extra.description.value = 'd'.repeat(201);
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  extra.description.value = 'd'.repeat(200);
+  changePunishment(env, 'once-action', 'value', 'freeze');
+  assert.equal(editor.disabled, true);
+  changePunishment(env, 'once-action', 'value', 'customLogs');
+  await env.send();
+  const policy = JSON.parse(env.calls[1].options.body).punishmentPolicy;
+  assert.deepEqual(policy.once, { type: 'customLogs', logs: [log, { title: extra.title.value, description: extra.description.value }] });
+  assert.deepEqual(policy.repeat.action, action);
+});
+
+test('action combinations round-trip in order, prevent duplicates, and enforce shared log limits', async () => {
+  const log = (title) => ({ title, description: 'Description' });
+  const sequence = { type: 'sequence', actions: [
+    { type: 'customLogs', logs: [log('first'), log('second')] },
+    { type: 'freeze' },
+    { type: 'customLogs', logs: [log('third'), log('fourth'), log('fifth')] },
+  ] };
+  const policy = { enabled: true, entities: ['light.bedroom'], graceMinutes: 5,
+    once: sequence, repeat: { intervalMinutes: 15, action: { type: 'sequence', actions: [{ type: 'hideTimer' }] } } };
+  const env = setup({ canManagePunishments: true, punishmentPolicy: policy });
+  await tick();
+  const [, actions, add] = actionControls(env, 'once');
+  assert.equal(add.disabled, true);
+  const first = actions.children[0].actionFields;
+  const third = actions.children[2].actionFields;
+  assert.equal(first.logs.editor.children[3].disabled, true);
+  assert.equal(third.logs.editor.children[3].disabled, true);
+  const freezeOption = third.select.children.find(option => option.value === 'freeze');
+  assert.equal(freezeOption.disabled, true);
+  await env.send();
+  assert.deepEqual(JSON.parse(env.calls[1].options.body).punishmentPolicy, policy);
+  third.remove.listeners.click();
+  assert.equal(add.disabled, false);
+  assert.equal(first.logs.editor.children[3].disabled, false);
+  add.listeners.click();
+  assert.equal(actions.children.length, 3);
+  assert.equal(add.disabled, true);
+  assert.equal(actions.children[2].actionFields.select.value, 'addTime');
+  assert.equal(actions.children[2].actionFields.select.focused, true);
+  await env.send();
+  assert.deepEqual(JSON.parse(env.calls[2].options.body).punishmentPolicy.once.actions.map(action => action.type), ['customLogs', 'freeze', 'addTime']);
+  actions.children[2].actionFields.remove.listeners.click();
+  actions.children[1].actionFields.remove.listeners.click();
+  assert.equal(actions.children[0].actionFields.remove.hidden, true);
+  await env.send();
+  assert.deepEqual(JSON.parse(env.calls[3].options.body).punishmentPolicy.once, sequence.actions[0]);
+});
+
+test('custom log validation rejects unsafe placeholders, controls and overlong UTF-16 text', async () => {
+  const env = setup({ canManagePunishments: true, punishmentPolicy: {
+    enabled: true, entities: ['light.bedroom'], graceMinutes: 5,
+    once: { type: 'customLogs', logs: [{ title: 'ok', description: 'ok' }] }, repeat: null,
+  } });
+  await tick();
+  const [, actions] = actionControls(env, 'once');
+  const { title, description } = actions.children[0].actionFields.logs.editor.children[2].children[0].logFields;
+  for (const value of ['%USER%', 'a\nb', '😀'.repeat(41)]) {
+    title.value = value;
+    await env.send();
+    assert.equal(env.calls.length, 1);
+  }
+  title.value = '😀'.repeat(40);
+  description.value = '\u007f';
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  description.value = 'valid';
+  await env.send();
+  assert.equal(env.calls.length, 2);
 });
 
 test('form submission does not navigate away', async () => {
