@@ -50,6 +50,36 @@ function showSchedule(schedule, today) {
   document.querySelector('#schedule-overview').hidden = false;
 }
 
+function showHomeAssistant(homeAssistant) {
+  const section = document.querySelector('#home-assistant-setup');
+  if (!homeAssistant?.lockId) {
+    section.hidden = true;
+    return;
+  }
+  const origin = window.location.origin;
+  const lightsUrl = new URL('/api/lights', origin).toString();
+  document.querySelector('#ha-rest-command').textContent =
+    `rest_command:\n  light_state_webhook:\n    url: "${lightsUrl}"\n    method: post\n    content_type: "application/json"\n    payload: "{{ payload }}"`;
+  document.querySelector('#ha-lock-id').textContent = `Lock ID: ${homeAssistant.lockId}`;
+  const ready = document.querySelector('#ha-blueprint-ready');
+  const missing = document.querySelector('#ha-secret-missing');
+  if (homeAssistant.secret) {
+    const blueprintUrl = new URL('/blueprint.yaml', origin);
+    blueprintUrl.searchParams.set('lock_id', homeAssistant.lockId);
+    blueprintUrl.searchParams.set('secret', homeAssistant.secret);
+    const blueprintHref = blueprintUrl.toString();
+    document.querySelector('#ha-blueprint-import').href =
+      `https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=${encodeURIComponent(blueprintHref)}`;
+    document.querySelector('#ha-blueprint-url').textContent = blueprintHref;
+    ready.hidden = false;
+    missing.hidden = true;
+  } else {
+    ready.hidden = true;
+    missing.hidden = false;
+  }
+  section.hidden = false;
+}
+
 async function showSession() {
   const status = document.querySelector('#session-status');
   const fragment = window.location.hash.slice(1);
@@ -76,7 +106,7 @@ async function showSession() {
     } else if (response.status === 400 || response.status === 401) {
       status.textContent = 'Could not verify your session. Reopen Bedtime from Chaster.';
     } else if (response.ok) {
-      const { role, today, schedule } = await response.json();
+      const { role, today, schedule, homeAssistant } = await response.json();
       status.textContent = `Chaster session verified · ${role}`;
       if (!today) status.textContent += ' · No valid Bedtime schedule available.';
       if (today) {
@@ -94,6 +124,7 @@ async function showSession() {
         }
         if (schedule) showSchedule(schedule, today);
       }
+      showHomeAssistant(homeAssistant);
     } else {
       throw new Error();
     }

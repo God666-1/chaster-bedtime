@@ -2,7 +2,10 @@ use std::{env, net::SocketAddr, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    extract::{
+        DefaultBodyLimit, Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderValue, StatusCode, header},
     middleware,
     response::{Html, IntoResponse, Response},
@@ -101,6 +104,7 @@ fn chaster_client() -> Result<Client, reqwest::Error> {
 fn app(chaster: Chaster) -> Router {
     Router::new()
         .route("/", get(main_page))
+        .route("/blueprint.yaml", get(blueprint))
         .route("/config", get(configuration_page))
         .route("/config.js", get(configuration_script))
         .route(
@@ -188,21 +192,57 @@ struct SessionRequest {
     main_token: String,
 }
 
-// Read only the role and configuration container; never forward upstream lock or user data.
+// Read only the role, participant verification, and configuration container;
+// never forward upstream lock or user data.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SessionUpstream {
     role: Role,
+    #[serde(default)]
+    user_id: Option<String>,
     #[serde(default)]
     session: Option<SessionConfig>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SessionConfig {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    lock: Option<SessionLock>,
     #[serde(default)]
     config: serde_json::Value,
 }
 
+#[derive(Deserialize)]
+struct SessionLock {
+    #[serde(rename = "_id", default)]
+    id: Option<String>,
+    #[serde(default)]
+    user: Option<SessionParticipant>,
+    #[serde(default)]
+    keyholder: Option<SessionParticipant>,
+}
+
+#[derive(Deserialize)]
+struct SessionParticipant {
+    #[serde(rename = "_id", default)]
+    id: Option<String>,
+}
+
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HomeAssistantView {
+    lock_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SessionView {
     role: Role,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -210,12 +250,55 @@ struct SessionView {
     // Only the validated, typed Bedtime schedule—not the Chaster config object.
     #[serde(skip_serializing_if = "Option::is_none")]
     schedule: Option<configuration::Schedule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_assistant: Option<HomeAssistantView>,
 }
 
 impl SessionUpstream {
+    #[cfg(test)]
     fn into_view(self, now: chrono::DateTime<chrono::Utc>) -> SessionView {
-        let schedule = self
-            .session
+        self.into_view_for_session(now, None, None)
+    }
+
+    fn into_view_for_session(
+        self,
+        now: chrono::DateTime<chrono::Utc>,
+        master_key: Option<&[u8; 32]>,
+        expected_slug: Option<&str>,
+    ) -> SessionView {
+        let user_id = self.user_id.as_deref().filter(|s| lights::safe_id(s));
+        let session = self.session;
+        let home_assistant = session.as_ref().and_then(|session| {
+            let key = master_key?;
+            let slug = expected_slug?;
+            if session.slug.as_deref() != Some(slug) {
+                return None;
+            }
+            let session_id = session
+                .session_id
+                .as_deref()
+                .filter(|s| lights::safe_id(s))?;
+            let lock = session.lock.as_ref()?;
+            let lock_id = lock.id.as_deref().filter(|s| lights::safe_id(s))?;
+            let actor = match self.role {
+                Role::Wearer => lock.user.as_ref()?.id.as_deref(),
+                Role::Keyholder => lock.keyholder.as_ref()?.id.as_deref(),
+            };
+            if actor != user_id || user_id.is_none() {
+                return None;
+            }
+            let secret = session
+                .config
+                .get("homeAssistantSecretEncrypted")
+                .and_then(|v| v.as_str())
+                .and_then(|ciphertext| crypto::decrypt(key, session_id, ciphertext))
+                .filter(|s| configuration::valid_secret(s));
+            Some(HomeAssistantView {
+                lock_id: lock_id.to_owned(),
+                secret,
+            })
+        });
+        let schedule = session
             .and_then(|session| session.config.get("bedtime").cloned())
             .and_then(|value| serde_json::from_value::<configuration::Schedule>(value).ok());
         let today = schedule.as_ref().and_then(|schedule| schedule.today(now));
@@ -223,8 +306,115 @@ impl SessionUpstream {
             role: self.role,
             schedule: schedule.filter(|_| today.is_some()),
             today,
+            home_assistant,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct BlueprintQuery {
+    lock_id: Option<String>,
+    secret: Option<String>,
+}
+
+async fn blueprint(
+    query: Result<Query<BlueprintQuery>, QueryRejection>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let Query(query) = query.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let lock_id = match query.lock_id.as_deref() {
+        Some(value) if lights::safe_id(value) => value,
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+        None => "YOUR_LOCK_ID",
+    };
+    let secret = match query.secret.as_deref() {
+        Some(value) if configuration::valid_secret(value) => value,
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+        None => "YOUR_PER_LOCK_SECRET",
+    };
+    let body = format!(
+        r#"blueprint:
+  name: Notify Chaster on light change
+  description: >
+    Automatically triggers whenever any light entity changes between on and off,
+    and sends a POST request with a SHA-256 obfuscated entity ID.
+  domain: automation
+  input:
+    rest_command_action:
+      name: REST Command Action
+      description: The rest_command action configured in configuration.yaml.
+      default: rest_command.light_state_webhook
+      selector:
+        text:
+    hash_salt:
+      name: Hash Salt (Optional)
+      description: >
+        Secret salt mixed into the SHA-256 hash so external callers cannot
+        reverse-lookup common entity_ids.
+      default: ""
+      selector:
+        text:
+    lock_id:
+      name: Lock ID
+      description: Value sent in the JSON payload as lock_id.
+      default: "{lock_id}"
+      selector:
+        text:
+    secret:
+      name: Secret
+      description: Value sent in the JSON payload as secret.
+      default: "{secret}"
+      selector:
+        text:
+
+mode: parallel
+max: 50
+
+variables:
+  hash_salt_var: !input hash_salt
+  lock_id_var: !input lock_id
+  secret_var: !input secret
+
+triggers:
+  - trigger: event
+    event_type: state_changed
+
+conditions:
+  - condition: template
+    value_template: >
+      {{% set eid = trigger.event.data.entity_id | default('') %}}
+      {{% set old_s = trigger.event.data.old_state.state if trigger.event.data.old_state is not none else '' %}}
+      {{% set new_s = trigger.event.data.new_state.state if trigger.event.data.new_state is not none else '' %}}
+      {{{{
+        eid.startswith('light.')
+        and old_s != new_s
+        and new_s in ['on', 'off']
+      }}}}
+
+actions:
+  - alias: Send POST with obfuscated light ID
+    action: !input rest_command_action
+    data:
+      payload: >
+        {{% set raw_id = trigger.event.data.entity_id %}}
+        {{% set obfuscated_id = (hash_salt_var ~ raw_id) | sha256 %}}
+        {{{{
+          {{
+            "entity_id": obfuscated_id,
+            "new_state": trigger.event.data.new_state.state,
+            "lock_id": lock_id_var,
+            "secret": secret_var
+          }} | to_json
+        }}}}
+"#
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/yaml; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        body,
+    ))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -267,7 +457,13 @@ async fn session(
         StatusCode::OK => upstream
             .json::<SessionUpstream>()
             .await
-            .map(|upstream| Json(upstream.into_view(chrono::Utc::now())))
+            .map(|upstream| {
+                Json(upstream.into_view_for_session(
+                    chrono::Utc::now(),
+                    chaster.master_key.as_ref(),
+                    chaster.extension_slug.as_deref(),
+                ))
+            })
             .map_err(|_| StatusCode::BAD_GATEWAY),
         StatusCode::BAD_REQUEST
         | StatusCode::UNAUTHORIZED

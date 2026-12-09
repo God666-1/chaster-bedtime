@@ -230,3 +230,18 @@ h1 {
 .save-help {
   margin: 0;
 }
+
+#home-assistant-setup {
+  margin-block-start: 1.25rem;
+}
+
+#home-assistant-setup pre {
+  overflow-x: auto;
+  border: 1px solid GrayText;
+  border-radius: 0.5rem;
+  padding: 0.75rem 1rem;
+}
+
+.ha-url-wrap {
+  overflow-wrap: anywhere;
+}

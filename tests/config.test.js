@@ -31,8 +31,8 @@ function setup({ schedule = null, secret = null, canManageSecret = false, canMan
   for (const id of [
     'status', 'schedule', 'weekdays', 'overrides', 'add', 'timezone',
     'secret-section', 'secret-unavailable', 'secret', 'generate-secret',
-    'punishments', 'punishment-enabled', 'punishment-settings', 'punishment-warning',
-    'punishment-entities', 'punishment-grace', 'punishment-interval',
+    'punishments', 'punishment-enabled', 'punishment-settings',
+    'punishment-grace', 'punishment-interval',
     ...['once', 'repeat'].flatMap(cadence => ['', '-settings'].map(suffix => `punishment-${cadence}${suffix}`)),
   ]) {
     const tag = html.match(new RegExp(`<([\\w-]+)\\b[^>]*\\bid="${id}"[^>]*>`));
@@ -164,7 +164,6 @@ test('a previously enabled legacy policy is ignored and does not become live on 
   assert.equal(punishmentInput(env, 'enabled').checked, false);
   assert.equal(punishmentInput(env, 'settings').hidden, true);
   assert.equal(punishmentInput(env, 'settings').disabled, true);
-  assert.equal(punishmentInput(env, 'entities').value, '');
   assert.equal(punishmentInput(env, 'once').checked, false);
   await env.send();
   const body = JSON.parse(env.calls[1].options.body);
@@ -182,21 +181,17 @@ test('punishment settings stay hidden and are omitted without permission', async
   assert.equal('punishmentPolicy' in JSON.parse(env.calls[1].options.body), false);
 });
 
-test('explicitly enabling real actions requires at least one light and one cadence', async () => {
+test('explicitly enabling real actions requires at least one cadence and removes entity selection and warning text', async () => {
   const env = setup({ canManagePunishments: true });
   await tick();
   const enabledTag = html.match(/<input\b[^>]*\bid="punishment-enabled"[^>]*>/)?.[0];
   assert.match(enabledTag, /type="checkbox"/);
-  assert.match(enabledTag, /aria-describedby="punishment-warning"/);
-  assert.match(html, /Lock changes are never reversed automatically[\s\S]*keyholder must undo them manually/);
-  assert.match(html, /logs do not directly modify the lock[\s\S]*other extensions may be configured to react/);
+  assert.doesNotMatch(html, /punishment-entities/);
+  assert.doesNotMatch(html, /punishment-warning/);
+  assert.doesNotMatch(html, /Lock changes are never reversed automatically/);
+  assert.doesNotMatch(html, /Every listed light must send fresh state/);
   changePunishment(env, 'enabled', 'checked', true);
   assert.equal(punishmentInput(env, 'settings').hidden, false);
-  await env.send();
-  assert.equal(env.calls.length, 1);
-  assert.match(env.elements.status.textContent, /at least one light entity/);
-  assert.equal(punishmentInput(env, 'entities').focused, true);
-  punishmentInput(env, 'entities').value = ' light.bedroom, , light.hall ';
   await env.send();
   assert.equal(env.calls.length, 1);
   assert.match(env.elements.status.textContent, /at least one punishment cadence/);
@@ -209,7 +204,7 @@ test('explicitly enabling real actions requires at least one light and one caden
   assert.equal(punishmentInput(env, 'interval').disabled, true);
   await env.send();
   assert.deepEqual(JSON.parse(env.calls[1].options.body).punishmentPolicy, {
-    enabled: true, entities: ['light.bedroom', 'light.hall'], graceMinutes: 5,
+    enabled: true, entities: [], graceMinutes: 5,
     once: { type: 'freeze' }, repeat: null,
   });
   assert.equal(events(env).at(-1), 'save_success');
@@ -220,7 +215,7 @@ test('each punishment action round-trips independently for both cadences', async
   for (const [index, once] of actions.entries()) {
     const repeat = actions[(index + 1) % actions.length];
     const punishmentPolicy = {
-      enabled: true, entities: ['light.bedroom', 'light.hall'], graceMinutes: 0,
+      enabled: true, entities: [], graceMinutes: 0,
       once, repeat: { intervalMinutes: 15, action: repeat },
     };
     const env = setup({ canManagePunishments: true, punishmentPolicy });
@@ -243,7 +238,7 @@ test('each punishment action round-trips independently for both cadences', async
 
 test('turning actions off saves the disabled policy without saving unvalidated edits', async () => {
   const punishmentPolicy = {
-    enabled: true, entities: ['light.bedroom'], graceMinutes: 3,
+    enabled: true, entities: [], graceMinutes: 3,
     once: null, repeat: { intervalMinutes: 15, action: { type: 'hideTimer' } },
   };
   const env = setup({ canManagePunishments: true, punishmentPolicy });
@@ -642,7 +637,7 @@ test('action combinations round-trip in order, prevent duplicates, and enforce s
     { type: 'freeze' },
     { type: 'customLogs', logs: [log('third'), log('fourth'), log('fifth')] },
   ] };
-  const policy = { enabled: true, entities: ['light.bedroom'], graceMinutes: 5,
+  const policy = { enabled: true, entities: [], graceMinutes: 5,
     once: sequence, repeat: { intervalMinutes: 15, action: { type: 'sequence', actions: [{ type: 'hideTimer' }] } } };
   const env = setup({ canManagePunishments: true, punishmentPolicy: policy });
   await tick();

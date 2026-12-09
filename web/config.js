@@ -323,7 +323,6 @@ function loadPunishments(allowed, policy) {
   savedPunishmentPolicy = policy;
   punishmentField('enabled').checked = policy?.enabled === true;
   if (policy) {
-    punishmentField('entities').value = policy.entities.join(', ');
     punishmentField('grace').value = policy.graceMinutes;
     const loadAction = (cadence, action) => {
       punishmentField(cadence).checked = !!action;
@@ -339,13 +338,13 @@ function readPunishments() {
   if (punishmentSection.hidden) return undefined;
   if (!punishmentField('enabled').checked) {
     // Allow turning actions off even if the visible settings were edited to invalid values.
-    const { entities = [], graceMinutes = Number(punishmentField('grace').defaultValue), once = null, repeat = null } = savedPunishmentPolicy ?? {};
-    return { enabled: false, entities, graceMinutes, once, repeat };
+    const { graceMinutes = Number(punishmentField('grace').defaultValue), once = null, repeat = null } = savedPunishmentPolicy ?? {};
+    return { enabled: false, entities: [], graceMinutes, once, repeat };
   }
   const readAction = cadence => actionEditors[cadence].read();
   return {
     enabled: true,
-    entities: punishmentField('entities').value.split(',').map(name => name.trim()).filter(Boolean),
+    entities: [],
     graceMinutes: Number(punishmentField('grace').value),
     once: punishmentField('once').checked ? readAction('once') : null,
     repeat: punishmentField('repeat').checked ? { intervalMinutes: Number(punishmentField('interval').value), action: readAction('repeat') } : null,
@@ -453,11 +452,6 @@ window.addEventListener('message', async e => {
       }),
     };
     const punishmentPolicy = readPunishments();
-    if (punishmentPolicy?.enabled && !punishmentPolicy.entities.length) {
-      finishSave('save_failed', 'Enable real lock actions only after listing at least one light entity.');
-      punishmentField('entities').focus();
-      return;
-    }
     if (punishmentPolicy?.enabled && !punishmentPolicy.once && !punishmentPolicy.repeat) {
       finishSave('save_failed', 'Select at least one punishment cadence: once per night or repeat.');
       punishmentField('once').focus();

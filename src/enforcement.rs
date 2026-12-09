@@ -14,17 +14,17 @@ use crate::{
     Chaster,
     claims::{self, Cadence, MAX_ACTION_MINUTES, MAX_REPEAT_MINUTES, MIN_REPEAT_MINUTES},
     configuration::Schedule,
-    lights::{safe_id, session_url},
+    lights::{session_url, valid_entity_id},
     punishments::{Timing, TimingState},
 };
 
-pub(crate) const FRESHNESS: Duration = Duration::from_secs(180);
 const TICK: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Policy {
     enabled: bool,
+    #[serde(default)]
     entities: Vec<String>,
     grace_minutes: u64,
     once: Option<Action>,
@@ -154,18 +154,17 @@ impl Policy {
     pub(crate) fn valid(&self) -> bool {
         self.grace_minutes <= 1440
             && self.entities.len() <= 16
-            && self.entities.iter().enumerate().all(|(i, name)| {
-                name.len() <= 128
-                    && name.strip_prefix("light.").is_some_and(safe_id)
-                    && !self.entities[..i].contains(name)
-            })
+            && self
+                .entities
+                .iter()
+                .enumerate()
+                .all(|(i, name)| valid_entity_id(name) && !self.entities[..i].contains(name))
             && self.once.as_ref().is_none_or(Action::valid)
             && self.repeat.as_ref().is_none_or(|r| {
                 (MIN_REPEAT_MINUTES..=MAX_REPEAT_MINUTES).contains(&r.interval_minutes)
                     && r.action.valid()
             })
-            && (!self.enabled
-                || (!self.entities.is_empty() && (self.once.is_some() || self.repeat.is_some())))
+            && (!self.enabled || self.once.is_some() || self.repeat.is_some())
     }
 }
 

@@ -119,3 +119,82 @@ async fn verified_session_endpoint_exposes_no_private_config() {
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn verified_session_exposes_home_assistant_only_to_matching_participant() {
+    let key = [7; 32];
+    let secret = "a".repeat(64);
+    let ciphertext = crate::crypto::encrypt(&key, "sess_1", &secret).unwrap();
+    let upstream = Router::new().route(
+        "/auth/{token}",
+        get(move |Path(token): Path<String>| {
+            let ciphertext = ciphertext.clone();
+            async move {
+                let (role, user_id, slug, ct) = match token.as_str() {
+                    "wearer" => ("wearer", "w1", "bedtime", Some(ciphertext)),
+                    "keyholder" => ("keyholder", "k1", "bedtime", Some(ciphertext)),
+                    "no-secret" => ("wearer", "w1", "bedtime", None),
+                    "wrong-user" => ("wearer", "intruder", "bedtime", Some(ciphertext)),
+                    _ => ("wearer", "w1", "other-ext", Some(ciphertext)),
+                };
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "role": role,
+                        "userId": user_id,
+                        "session": {
+                            "sessionId": "sess_1",
+                            "slug": slug,
+                            "lock": {
+                                "_id": "lock_1",
+                                "user": {"_id": "w1"},
+                                "keyholder": {"_id": "k1"}
+                            },
+                            "config": {
+                                "homeAssistantSecretEncrypted": ct
+                            }
+                        }
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url =
+        reqwest::Url::parse(&format!("http://{}/auth/", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let router = app(Chaster {
+        client: chaster_client().unwrap(),
+        sessions_url: url.clone(),
+        configurations_url: url.clone(),
+        extension_sessions_url: url,
+        developer_token: Some("developer".into()),
+        extension_slug: Some("bedtime".into()),
+        master_key: Some(key),
+        light_states: Default::default(),
+    });
+    for (token, expected) in [
+        ("wearer", json!({"lockId": "lock_1", "secret": secret})),
+        ("keyholder", json!({"lockId": "lock_1", "secret": secret})),
+        ("no-secret", json!({"lockId": "lock_1"})),
+        ("wrong-user", Value::Null),
+        ("wrong-slug", Value::Null),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/session")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"mainToken": token}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(result["homeAssistant"], expected, "{token}");
+        assert!(!result.to_string().contains("homeAssistantSecretEncrypted"));
+    }
+    server.abort();
+}

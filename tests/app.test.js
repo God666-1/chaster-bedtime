@@ -16,8 +16,9 @@ async function render(body, status = 200) {
       },
       createElement: element,
     },
-    window: { location: { hash: `#${encodeURIComponent('{"mainToken":"test"}')}` } },
+    window: { location: { origin: 'https://bedtime.example.com', hash: `#${encodeURIComponent('{"mainToken":"test"}')}` } },
     fetch: async () => ({ status, ok: status === 200, json: async () => body }),
+    URL,
   });
   return (id) => elements.get(id);
 }
@@ -68,4 +69,36 @@ test('unverified and unconfigured sessions do not render the overview', async ()
   const unconfigured = await render({ role: 'keyholder' });
   assert.equal(unauthorized('#schedule-overview'), undefined);
   assert.equal(unconfigured('#schedule-overview'), undefined);
+  assert.equal(unconfigured('#home-assistant-setup').hidden, true);
+});
+
+for (const role of ['wearer', 'keyholder']) {
+  test(`${role} sees Home Assistant setup and pre-filled blueprint import link`, async () => {
+    const lockId = 'lock_123';
+    const secret = 'a'.repeat(64);
+    const get = await render({ role, homeAssistant: { lockId, secret } });
+    assert.equal(get('#home-assistant-setup').hidden, false);
+    assert.match(get('#ha-rest-command').textContent, /https:\/\/bedtime\.example\.com\/api\/lights/);
+    assert.match(get('#ha-rest-command').textContent, /rest_command:/);
+    assert.equal(get('#ha-lock-id').textContent, `Lock ID: ${lockId}`);
+    assert.equal(get('#ha-blueprint-ready').hidden, false);
+    assert.equal(get('#ha-secret-missing').hidden, true);
+    const expectedBlueprint = `https://bedtime.example.com/blueprint.yaml?lock_id=${lockId}&secret=${secret}`;
+    assert.equal(get('#ha-blueprint-url').textContent, expectedBlueprint);
+    assert.equal(
+      get('#ha-blueprint-import').href,
+      `https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=${encodeURIComponent(expectedBlueprint)}`,
+    );
+    const html = readFileSync(require.resolve('../web/index.html'), 'utf8');
+    const anchor = html.match(/<a\b[^>]*\bid="ha-blueprint-import"[^>]*>/)?.[0];
+    assert.match(anchor, /target="_blank"/);
+    assert.match(anchor, /rel="noopener noreferrer"/);
+  });
+}
+
+test('overview asks user to generate a secret first when none is configured yet', async () => {
+  const get = await render({ role: 'wearer', homeAssistant: { lockId: 'lock_123' } });
+  assert.equal(get('#home-assistant-setup').hidden, false);
+  assert.equal(get('#ha-blueprint-ready').hidden, true);
+  assert.equal(get('#ha-secret-missing').hidden, false);
 });

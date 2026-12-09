@@ -39,7 +39,7 @@ pub(crate) struct LightStates(HashMap<LightKey, LightObservation>);
 impl LightStates {
     #[cfg(test)]
     pub(crate) fn expire(&mut self) {
-        let expired = Instant::now() - crate::enforcement::FRESHNESS;
+        let expired = Instant::now() - STATE_TTL;
         for (_, seen, _, _) in self.0.values_mut() {
             *seen = expired;
         }
@@ -48,8 +48,9 @@ impl LightStates {
     pub(crate) fn sessions(&self, now: Instant) -> HashSet<(String, String)> {
         self.0
             .iter()
-            .filter(|(_, (_, seen, _, _))| {
-                now.saturating_duration_since(*seen) < crate::enforcement::FRESHNESS
+            .filter(|(_, (state, seen, _, _))| {
+                matches!(state, Observed::On | Observed::Uncertain)
+                    && now.saturating_duration_since(*seen) < STATE_TTL
             })
             .map(|((lock, session, _), _)| (lock.clone(), session.clone()))
             .collect()
@@ -63,6 +64,26 @@ impl LightStates {
         credential: &str,
         now: Instant,
     ) -> Option<(bool, Instant)> {
+        if entities.is_empty() {
+            let mut on = false;
+            let mut changed = None;
+            for ((entry_lock, entry_session, _), (state, seen, since, encrypted)) in &self.0 {
+                if entry_lock != lock
+                    || entry_session != session
+                    || encrypted != credential
+                    || now.saturating_duration_since(*seen) >= STATE_TTL
+                {
+                    continue;
+                }
+                match state {
+                    Observed::On | Observed::Uncertain => on = true,
+                    Observed::Off => {}
+                    Observed::Unknown => continue,
+                }
+                changed = Some(changed.map_or(*since, |old: Instant| old.max(*since)));
+            }
+            return changed.map(|since| (on, since));
+        }
         let mut on = false;
         let mut changed = None;
         for entity in entities {
@@ -70,7 +91,7 @@ impl LightStates {
                 self.0.get(&(lock.into(), session.into(), entity.clone()))?;
             if matches!(state, Observed::Uncertain | Observed::Unknown)
                 || encrypted != credential
-                || now.saturating_duration_since(*seen) >= crate::enforcement::FRESHNESS
+                || now.saturating_duration_since(*seen) >= STATE_TTL
             {
                 return None;
             }
@@ -104,6 +125,10 @@ pub(crate) fn safe_id(s: &str) -> bool {
         && s.len() <= 128
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub(crate) fn valid_entity_id(s: &str) -> bool {
+    (s.len() <= 128 && s.strip_prefix("light.").is_some_and(safe_id)) || valid_secret(s)
 }
 
 pub(crate) fn session_url(
@@ -235,8 +260,7 @@ pub(crate) async fn event(
 ) -> Result<StatusCode, StatusCode> {
     let Json(event) = request.map_err(|e| e.status())?;
     if !safe_id(&event.lock_id)
-        || event.entity_id.len() > 128
-        || !event.entity_id.strip_prefix("light.").is_some_and(safe_id)
+        || !valid_entity_id(&event.entity_id)
         || !valid_secret(&event.secret)
     {
         return Err(StatusCode::BAD_REQUEST);
@@ -334,9 +358,7 @@ pub(crate) async fn event(
         .0
         .get(&key)
         .filter(|(state, seen, _, encrypted)| {
-            *state == observed
-                && encrypted == credential
-                && now.duration_since(*seen) < crate::enforcement::FRESHNESS
+            *state == observed && encrypted == credential && now.duration_since(*seen) < STATE_TTL
         })
         .map_or(now, |(_, _, since, _)| *since);
     states

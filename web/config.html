@@ -32,15 +32,10 @@
 
       <fieldset id="punishments" class="config-card" hidden disabled>
         <legend>Bedtime punishment</legend>
-        <label class="check-field"><input type="checkbox" id="punishment-enabled" aria-describedby="punishment-warning" aria-controls="punishment-settings"> Enable punishment actions</label>
-        <p id="punishment-warning" class="mode-warning"><strong>Lock changes are never reversed automatically.</strong> A keyholder must undo them manually. Custom history logs do not directly modify the lock, but other extensions may be configured to react to them.</p>
+        <label class="check-field"><input type="checkbox" id="punishment-enabled" aria-controls="punishment-settings"> Enable punishment actions</label>
         <fieldset id="punishment-settings" class="punishment-settings" hidden disabled>
           <legend>Action settings</legend>
-          <p>Every listed light must send fresh state, including when it is off.</p>
           <div class="field-grid">
-            <label class="field">Light entities (comma-separated)
-              <input id="punishment-entities" placeholder="light.bedroom, light.hall" autocomplete="off" spellcheck="false">
-            </label>
             <label class="field">Grace period (minutes)
               <input id="punishment-grace" type="number" min="0" max="1440" value="5" required>
             </label>

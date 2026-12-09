@@ -1136,7 +1136,7 @@ mod home_assistant {
             mock.0.lock().unwrap().actions[0].1,
             json!({"action":{"name":"add_time","params":300}})
         );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 1); // Only the existing light-edge event.
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 2); // Prior on expired after TTL, so the re-on logged again.
         server.abort();
     }
 
@@ -1339,5 +1339,123 @@ mod home_assistant {
         );
         assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn hashed_entities_and_empty_entity_list_trigger_change_only_punishments() {
+        use crate::enforcement::Evaluator;
+        use std::time::Instant;
+        let (chaster, mock, server) = setup_chaster().await;
+        let app = app(chaster.clone());
+        let directory = ClaimDir::new();
+        let hashed_id = "c".repeat(64);
+        let policy =
+            json!({"enabled":true,"entities":[],"graceMinutes":0,"once":{"type":"freeze"}});
+        let response = post_json(&app, "/api/configuration/save", json!({"configurationToken":"token","schedule":schedule(true),"punishmentPolicy":policy})).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        for bad_entity in ["bedroom", &"c".repeat(63), &"G".repeat(64), "light.bad/id"] {
+            assert_eq!(
+                event(&app, "one", bad_entity, "on", SECRET).await,
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        assert_eq!(
+            event(&app, "one", &hashed_id, "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        let epoch = Instant::now();
+        let mut evaluator = Evaluator::default();
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            mock.0.lock().unwrap().actions,
+            vec![("one".into(), json!({"action":{"name":"freeze"}}))]
+        );
+        assert_eq!(
+            event(&app, "one", &hashed_id, "off", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                .await
+                .is_none()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn blueprint_endpoint_validates_inputs_and_renders_yaml() {
+        let app = super::app(state(
+            Url::parse("https://api.chaster.app/api/extensions/auth/sessions/").unwrap(),
+            None,
+        ));
+        let default_response = app
+            .clone()
+            .oneshot(Request::get("/blueprint.yaml").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(default_response.status(), StatusCode::OK);
+        assert_eq!(
+            default_response.headers()[header::CONTENT_TYPE],
+            "text/yaml; charset=utf-8"
+        );
+        assert_eq!(
+            default_response.headers()[header::CACHE_CONTROL],
+            "no-store"
+        );
+        assert_eq!(
+            default_response.headers()[header::REFERRER_POLICY],
+            "no-referrer"
+        );
+        let default_yaml = String::from_utf8(
+            to_bytes(default_response.into_body(), 16 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(default_yaml.contains("default: \"YOUR_LOCK_ID\""));
+        assert!(default_yaml.contains("default: \"YOUR_PER_LOCK_SECRET\""));
+        assert!(default_yaml.contains("| sha256"));
+
+        let filled_response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/blueprint.yaml?lock_id=lock_abc&secret={SECRET}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filled_response.status(), StatusCode::OK);
+        let filled_yaml = String::from_utf8(
+            to_bytes(filled_response.into_body(), 16 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(filled_yaml.contains("default: \"lock_abc\""));
+        assert!(filled_yaml.contains(&format!("default: \"{SECRET}\"")));
+
+        for bad in [
+            "/blueprint.yaml?lock_id=bad%20id",
+            "/blueprint.yaml?secret=not-hex",
+            "/blueprint.yaml?lock_id=ok&secret=ABC",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(bad).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
     }
 }
