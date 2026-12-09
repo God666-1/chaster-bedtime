@@ -94,6 +94,44 @@ impl Schedule {
         }
     }
 
+    pub(crate) fn announcement_timezone(&self) -> Option<chrono_tz::Tz> {
+        self.complete()
+            .then(|| self.timezone.parse().ok())
+            .flatten()
+    }
+
+    // Call with the timezone returned by announcement_timezone. None is an
+    // explicitly disabled night; unresolvable DST endpoints are errors.
+    pub(crate) fn announcement_night(
+        &self,
+        tz: chrono_tz::Tz,
+        day: NaiveDate,
+    ) -> Result<
+        Option<(
+            chrono::DateTime<chrono_tz::Tz>,
+            chrono::DateTime<chrono_tz::Tz>,
+        )>,
+        (),
+    > {
+        use chrono::{NaiveTime, TimeZone};
+        let (bed, wake) = self.resolved(day);
+        let endpoint = |date: NaiveDate, time| {
+            let time = NaiveTime::parse_from_str(time, "%H:%M").map_err(|_| ())?;
+            tz.from_local_datetime(&date.and_time(time))
+                .single()
+                .ok_or(())
+        };
+        match (bed, wake) {
+            (None, None) => Ok(None),
+            (Some(bed), Some(wake)) => {
+                let start = endpoint(day, bed)?;
+                let end = endpoint(day.succ_opt().ok_or(())?, wake)?;
+                (start < end).then_some(Some((start, end))).ok_or(())
+            }
+            _ => Err(()),
+        }
+    }
+
     pub(crate) fn today(&self, now: chrono::DateTime<chrono::Utc>) -> Option<Today> {
         if !self.valid() {
             return None;
