@@ -238,19 +238,59 @@ impl Evaluator {
         epoch: Instant,
         directory: &Path,
     ) -> Option<()> {
-        let config = verified_config(chaster, lock, id).await?;
-        let policy: Policy = serde_json::from_value(config["punishmentPolicy"].clone()).ok()?;
-        if !policy.enabled || !policy.valid() {
+        let Some(config) = verified_config(chaster, lock, id).await else {
+            if crate::logging::debug_enabled() {
+                eprintln!(
+                    "punishments: session verification failed or policy not bound to session"
+                );
+            }
             return None;
-        }
-        let schedule: Schedule = serde_json::from_value(config["bedtime"].clone()).ok()?;
-        let credential = config["homeAssistantSecretEncrypted"].as_str()?;
+        };
+        let Some(policy) = serde_json::from_value::<Policy>(config["punishmentPolicy"].clone())
+            .ok()
+            .filter(|policy| policy.enabled && policy.valid())
+        else {
+            if crate::logging::debug_enabled() {
+                eprintln!("punishments: policy missing, disabled, or invalid");
+            }
+            return None;
+        };
+        let Some(schedule) = serde_json::from_value::<Schedule>(config["bedtime"].clone()).ok()
+        else {
+            if crate::logging::debug_enabled() {
+                eprintln!("punishments: schedule missing or invalid");
+            }
+            return None;
+        };
+        let Some(credential) = config["homeAssistantSecretEncrypted"].as_str() else {
+            if crate::logging::debug_enabled() {
+                eprintln!("punishments: missing encrypted credential on session");
+            }
+            return None;
+        };
         let (now, night, continuity) = {
             let states = chaster.light_states.lock().await;
             let now = Instant::now();
-            let night = schedule.night(Utc::now()).ok()??;
-            let (on, continuity) = states.aggregate(lock, id, &policy.entities, credential, now)?;
+            let Some(night) = schedule.night(Utc::now()).ok().flatten() else {
+                if crate::logging::debug_enabled() {
+                    eprintln!(
+                        "punishments: outside nighttime or schedule incomplete/DST-ambiguous"
+                    );
+                }
+                return None;
+            };
+            let Some((on, continuity)) =
+                states.aggregate(lock, id, &policy.entities, credential, now)
+            else {
+                if crate::logging::debug_enabled() {
+                    eprintln!("punishments: no valid light observations for session");
+                }
+                return None;
+            };
             if !on {
+                if crate::logging::debug_enabled() {
+                    eprintln!("punishments: all tracked lights are off");
+                }
                 return None;
             }
             (now, night, continuity)
@@ -287,6 +327,12 @@ impl Evaluator {
             run.once_claimed, // Cache only an already-durable reservation.
         );
         if !due.once && !due.repeat {
+            if crate::logging::debug_enabled() {
+                eprintln!(
+                    "punishments: light on during night={night}; waiting for grace/interval (grace_minutes={})",
+                    policy.grace_minutes
+                );
+            }
             return Some(());
         }
         // Re-verify upstream immediately before committing a due reservation. Never hold
@@ -333,7 +379,12 @@ impl Evaluator {
         .await
         {
             Ok(Ok(Some(attempt))) => attempt,
-            Ok(Ok(None)) => return Some(()),
+            Ok(Ok(None)) => {
+                if crate::logging::debug_enabled() {
+                    eprintln!("punishments: due action skipped by claim budget or spacing");
+                }
+                return Some(());
+            }
             _ => {
                 eprintln!("bedtime punishment: could not durably reserve action; not sent");
                 return None;
@@ -360,6 +411,9 @@ impl Evaluator {
                     Some((true, recheck_since)) if recheck_since <= now
                 )
             {
+                if crate::logging::debug_enabled() {
+                    eprintln!("punishments: dispatch skipped after recheck");
+                }
                 // Keep the reservation even if we skip dispatch; no automatic recovery.
                 return None;
             }
@@ -376,11 +430,25 @@ impl Evaluator {
                 .json(&body)
                 .send()
                 .await;
-            if !result.is_ok_and(|response| response.status() == StatusCode::CREATED) {
-                eprintln!(
-                    "bedtime punishment: action not confirmed; no further action for this night"
-                );
-                return Some(());
+            match result {
+                Ok(response) if response.status() == StatusCode::CREATED => {
+                    if crate::logging::debug_enabled() {
+                        eprintln!("punishments: write {} confirmed (201)", index + 1);
+                    }
+                }
+                Ok(response) => {
+                    eprintln!(
+                        "bedtime punishment: action not confirmed (HTTP {}); no further action for this night",
+                        response.status()
+                    );
+                    return Some(());
+                }
+                Err(_) => {
+                    eprintln!(
+                        "bedtime punishment: action request failed; no further action for this night"
+                    );
+                    return Some(());
+                }
             }
         }
         {

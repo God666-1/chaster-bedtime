@@ -65,6 +65,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         developer_token,
     };
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    if env::var("BEDTIME_LOG_LEVEL").is_ok_and(|level| level.eq_ignore_ascii_case("debug")) {
+        logging::set_debug(true);
+    }
+    spawn_log_signal_handlers()?;
     eprintln!("Bedtime listening on {}", listener.local_addr()?);
     if let Some(directory) =
         env::var_os("BEDTIME_PUNISHMENT_CLAIM_DIR").filter(|path| !path.is_empty())
@@ -88,6 +92,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     axum::serve(listener, app(chaster)).await?;
+    Ok(())
+}
+
+fn spawn_log_signal_handlers() -> Result<(), std::io::Error> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut enable = signal(SignalKind::user_defined1())?;
+    let mut disable = signal(SignalKind::user_defined2())?;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(()) = enable.recv() => logging::set_debug(true),
+                Some(()) = disable.recv() => logging::set_debug(false),
+                else => break,
+            }
+        }
+    });
     Ok(())
 }
 
@@ -479,6 +499,7 @@ mod configuration;
 mod crypto;
 mod enforcement;
 mod lights;
+mod logging;
 mod punishments;
 #[cfg(test)]
 mod session_tests;

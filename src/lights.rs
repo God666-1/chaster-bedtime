@@ -198,6 +198,12 @@ async fn find_session(
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         if response.status() != StatusCode::OK {
+            if crate::logging::debug_enabled() {
+                eprintln!(
+                    "lights: Chaster session search failed ({})",
+                    response.status()
+                );
+            }
             return Err(StatusCode::BAD_GATEWAY);
         }
         let page: Value = response.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -215,6 +221,9 @@ async fn find_session(
             }
         }
         if !page["hasMore"].as_bool().ok_or(StatusCode::BAD_GATEWAY)? {
+            if crate::logging::debug_enabled() {
+                eprintln!("lights: lock not found in active sessions");
+            }
             return Err(StatusCode::UNAUTHORIZED);
         }
         let next = results
@@ -246,6 +255,12 @@ async fn authenticated_session(
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     if response.status() != StatusCode::OK {
+        if crate::logging::debug_enabled() {
+            eprintln!(
+                "lights: Chaster session lookup failed ({})",
+                response.status()
+            );
+        }
         return Err(StatusCode::BAD_GATEWAY);
     }
     let response: Value = response.json().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -255,6 +270,9 @@ async fn authenticated_session(
         || session.pointer("/lock/_id").and_then(Value::as_str) != Some(&event.lock_id)
         || session.pointer("/lock/status").and_then(Value::as_str) != Some("locked")
     {
+        if crate::logging::debug_enabled() {
+            eprintln!("lights: session verification mismatch or lock not locked");
+        }
         return Err(StatusCode::UNAUTHORIZED);
     }
     let key = chaster
@@ -264,11 +282,24 @@ async fn authenticated_session(
     let ciphertext = session
         .pointer("/config/homeAssistantSecretEncrypted")
         .and_then(Value::as_str)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .ok_or_else(|| {
+            if crate::logging::debug_enabled() {
+                eprintln!("lights: no Home Assistant secret configured on lock");
+            }
+            StatusCode::UNAUTHORIZED
+        })?;
     let expected = crate::crypto::decrypt(key, id, ciphertext)
         .filter(|s| valid_secret(s))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .ok_or_else(|| {
+            if crate::logging::debug_enabled() {
+                eprintln!("lights: stored secret could not be decrypted for this session");
+            }
+            StatusCode::UNAUTHORIZED
+        })?;
     if !bool::from(expected.as_bytes().ct_eq(event.secret.as_bytes())) {
+        if crate::logging::debug_enabled() {
+            eprintln!("lights: provided secret did not match lock configuration");
+        }
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(session.clone())
@@ -278,11 +309,24 @@ pub(crate) async fn event(
     State(chaster): State<Chaster>,
     request: Result<Json<Event>, JsonRejection>,
 ) -> Result<StatusCode, StatusCode> {
-    let Json(event) = request.map_err(|e| e.status())?;
+    let Json(event) = request.map_err(|e| {
+        if crate::logging::debug_enabled() {
+            eprintln!("lights: invalid JSON payload ({})", e.status());
+        }
+        e.status()
+    })?;
     if !safe_id(&event.lock_id)
         || !valid_entity_id(&event.entity_id)
         || !valid_secret(&event.secret)
     {
+        if crate::logging::debug_enabled() {
+            eprintln!(
+                "lights: rejected invalid field (lock={}, entity={}, secret={})",
+                safe_id(&event.lock_id),
+                valid_entity_id(&event.entity_id),
+                valid_secret(&event.secret)
+            );
+        }
         return Err(StatusCode::BAD_REQUEST);
     }
     let developer = chaster
@@ -335,15 +379,28 @@ pub(crate) async fn event(
             .is_some_and(|(state, _, _, _)| *state == Observed::On)
     {
         let schedule: Schedule = serde_json::from_value(
-            session
-                .pointer("/config/bedtime")
-                .cloned()
-                .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
+            session.pointer("/config/bedtime").cloned().ok_or_else(|| {
+                if crate::logging::debug_enabled() {
+                    eprintln!("lights: missing bedtime schedule on lock (422)");
+                }
+                StatusCode::UNPROCESSABLE_ENTITY
+            })?,
         )
-        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-        let nighttime = schedule
-            .nighttime(chrono::Utc::now())
-            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        .map_err(|_| {
+            if crate::logging::debug_enabled() {
+                eprintln!("lights: invalid bedtime schedule structure on lock (422)");
+            }
+            StatusCode::UNPROCESSABLE_ENTITY
+        })?;
+        let nighttime = schedule.nighttime(chrono::Utc::now()).map_err(|_| {
+            if crate::logging::debug_enabled() {
+                eprintln!("lights: incomplete or DST-ambiguous bedtime schedule (422)");
+            }
+            StatusCode::UNPROCESSABLE_ENTITY
+        })?;
+        if crate::logging::debug_enabled() {
+            eprintln!("lights: evaluated on transition nighttime={nighttime}");
+        }
         if nighttime {
             let url = session_url(&chaster, &id, &["logs", "custom"])?;
             // Reserve before awaiting: cancellation during a write is also an uncertain outcome.
@@ -353,11 +410,21 @@ pub(crate) async fn event(
             );
             let response = chaster.client.post(url).bearer_auth(developer).json(&json!({"title":"bedtime violated", "description":"Light turned on during nighttime.", "role":"extension"})).send().await;
             match response {
-                Ok(response) if response.status() == StatusCode::CREATED => {}
+                Ok(response) if response.status() == StatusCode::CREATED => {
+                    if crate::logging::debug_enabled() {
+                        eprintln!("lights: logged bedtime violated (201)");
+                    }
+                }
                 Ok(response)
                     if response.status().is_client_error()
                         && response.status() != StatusCode::REQUEST_TIMEOUT =>
                 {
+                    if crate::logging::debug_enabled() {
+                        eprintln!(
+                            "lights: bedtime violated log rejected ({})",
+                            response.status()
+                        );
+                    }
                     if let Some(previous) = previous {
                         states.0.insert(key, previous);
                     } else {
@@ -365,7 +432,21 @@ pub(crate) async fn event(
                     }
                     return Err(StatusCode::BAD_GATEWAY);
                 }
-                _ => return Err(StatusCode::BAD_GATEWAY),
+                Ok(response) => {
+                    if crate::logging::debug_enabled() {
+                        eprintln!(
+                            "lights: bedtime violated log failed ({})",
+                            response.status()
+                        );
+                    }
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                Err(_) => {
+                    if crate::logging::debug_enabled() {
+                        eprintln!("lights: bedtime violated log request failed");
+                    }
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
             }
         }
     }
@@ -374,6 +455,13 @@ pub(crate) async fn event(
         LightState::Off => Observed::Off,
         LightState::Unknown => Observed::Unknown,
     };
+    let state_label = match observed {
+        Observed::On => "on",
+        Observed::Off => "off",
+        Observed::Unknown => "unknown",
+        Observed::Uncertain => "uncertain",
+    };
+    let prior = states.0.get(&key).map(|(state, _, _, _)| *state);
     let since = states
         .0
         .get(&key)
@@ -384,5 +472,11 @@ pub(crate) async fn event(
     states
         .0
         .insert(key, (observed, now, since, credential.into()));
+    if crate::logging::debug_enabled() {
+        eprintln!(
+            "lights: recorded state={state_label} changed={}",
+            prior != Some(observed)
+        );
+    }
     Ok(StatusCode::NO_CONTENT)
 }

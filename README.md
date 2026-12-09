@@ -124,6 +124,15 @@ curl -fsS http://127.0.0.1:3000/healthz
 
 To keep the user service running after logout and start it at boot, enable lingering with `sudo loginctl enable-linger "$USER"` (or ask the server admin). After uploading a new binary, run `systemctl --user restart chaster-bedtime` on Debian.
 
+To toggle diagnostic logging at runtime without restarting the server (so in-memory light states are preserved), send `SIGUSR1` for debug logs or `SIGUSR2` for normal logs, or set `BEDTIME_LOG_LEVEL=debug` at startup:
+
+```sh
+systemctl --user kill -s SIGUSR1 --kill-who=main chaster-bedtime
+systemctl --user kill -s SIGUSR2 --kill-who=main chaster-bedtime
+```
+
+Debug logs record event states, evaluation decisions, and Chaster response statuses without logging secrets, tokens, or raw payloads.
+
 For a private preview before configuring HTTPS, run `ssh -N -L 3300:127.0.0.1:3000 chaster` locally and open <http://127.0.0.1:3300/>.
 
 If your NetBird reverse proxy requires a peer IP, use `systemctl --user edit chaster-bedtime` and add a machine-local drop-in:
