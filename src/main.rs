@@ -1,0 +1,151 @@
+use std::{env, net::SocketAddr, time::Duration};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{StatusCode, header},
+    response::{Html, IntoResponse},
+    routing::{get, post},
+};
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone)]
+struct Chaster {
+    client: Client,
+    sessions_url: Url,
+    developer_token: Option<String>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let bind_addr: SocketAddr = env::var("BIND_ADDR")
+        .unwrap_or_else(|_| "127.0.0.1:3000".into())
+        .parse()?;
+    let developer_token = env::var("CHASTER_DEVELOPER_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    if developer_token.is_none() {
+        eprintln!("Preview mode: CHASTER_DEVELOPER_TOKEN is not set");
+    }
+    let chaster = Chaster {
+        client: chaster_client()?,
+        sessions_url: Url::parse("https://api.chaster.app/api/extensions/auth/sessions/")?,
+        developer_token,
+    };
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    eprintln!("Bedtime listening on {}", listener.local_addr()?);
+    axum::serve(listener, app(chaster)).await?;
+    Ok(())
+}
+
+fn chaster_client() -> Result<Client, reqwest::Error> {
+    // Never send credentials or the main token to a redirect target.
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+}
+
+fn app(chaster: Chaster) -> Router {
+    Router::new()
+        .route("/", get(main_page))
+        .route("/app.js", get(app_script))
+        .route("/style.css", get(stylesheet))
+        .route("/healthz", get(|| async { "ok" }))
+        .route("/api/session", post(session))
+        .layer(DefaultBodyLimit::max(4096))
+        .with_state(chaster)
+}
+
+async fn main_page() -> ([(header::HeaderName, &'static str); 2], Html<&'static str>) {
+    (
+        [
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+                 base-uri 'none'; frame-ancestors https://chaster.app https://*.chaster.app",
+            ),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(include_str!("../web/index.html")),
+    )
+}
+
+async fn app_script() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        include_str!("../web/app.js"),
+    )
+}
+
+async fn stylesheet() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("../web/style.css"),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionRequest {
+    main_token: String,
+}
+
+// Do not forward Chaster's lock object, user IDs or extension configuration.
+#[derive(Deserialize, Serialize)]
+struct SessionView {
+    role: Role,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    Wearer,
+    Keyholder,
+}
+
+async fn session(
+    State(chaster): State<Chaster>,
+    Json(request): Json<SessionRequest>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let token = &request.main_token;
+    if token.is_empty()
+        || matches!(token.as_str(), "." | "..")
+        || token.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let developer_token = chaster
+        .developer_token
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let mut url = chaster.sessions_url;
+    url.path_segments_mut()
+        .expect("Chaster API URL supports path segments")
+        .pop_if_empty()
+        .push(token);
+    let upstream = chaster
+        .client
+        .get(url)
+        .bearer_auth(developer_token)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    match upstream.status() {
+        StatusCode::OK => upstream
+            .json::<SessionView>()
+            .await
+            .map(|view| ([(header::CACHE_CONTROL, "no-store")], Json(view)))
+            .map_err(|_| StatusCode::BAD_GATEWAY),
+        StatusCode::BAD_REQUEST
+        | StatusCode::UNAUTHORIZED
+        | StatusCode::FORBIDDEN
+        | StatusCode::NOT_FOUND => Err(StatusCode::UNAUTHORIZED),
+        _ => Err(StatusCode::BAD_GATEWAY),
+    }
+}
+
+#[cfg(test)]
+mod tests;

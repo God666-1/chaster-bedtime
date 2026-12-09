@@ -1,0 +1,10 @@
+[Unit]
+Description=Chaster Bedtime extension
+
+[Service]
+EnvironmentFile=-%h/chaster-bedtime/.env
+ExecStart=%h/chaster-bedtime/chaster-bedtime
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
