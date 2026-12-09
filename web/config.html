@@ -39,6 +39,9 @@
             <label class="field">Grace period (minutes)
               <input id="punishment-grace" type="number" min="0" max="1440" value="5" required>
             </label>
+            <label class="field">Max added time per night (minutes, optional)
+              <input id="punishment-max-night-minutes" type="number" min="0" max="525600" placeholder="Unlimited">
+            </label>
           </div>
           <div class="field-grid cadence-grid">
             <fieldset class="cadence">
@@ -51,7 +54,7 @@
               <label class="check-field"><input type="checkbox" id="punishment-repeat"> Enable repeat during a continued violation</label>
               <div id="punishment-repeat-settings" class="cadence-settings" hidden>
                 <label class="field">Repeat interval (minutes)
-                  <input id="punishment-interval" type="number" min="15" max="1440" value="15" required disabled aria-describedby="punishment-interval-help">
+                  <input id="punishment-interval" type="number" min="5" max="1440" value="15" required disabled aria-describedby="punishment-interval-help">
                 </label>
                 <p id="punishment-interval-help" class="field-help">The first repeat follows grace plus one interval.</p>
               </div>

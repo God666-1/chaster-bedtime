@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Chaster,
-    claims::{self, Cadence, MAX_ACTION_MINUTES, MAX_REPEAT_MINUTES, MIN_REPEAT_MINUTES},
+    claims::{self, Cadence, MAX_MINUTES, MAX_REPEAT_MINUTES, MIN_REPEAT_MINUTES},
     configuration::Schedule,
     lights::{session_url, valid_entity_id},
     punishments::{Timing, TimingState},
@@ -27,6 +27,8 @@ pub(crate) struct Policy {
     #[serde(default)]
     entities: Vec<String>,
     grace_minutes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_added_minutes_per_night: Option<u64>,
     once: Option<Action>,
     repeat: Option<Repeat>,
 }
@@ -104,7 +106,7 @@ impl Action {
                 return false;
             }
         }
-        log_count <= 5 && self.minutes() <= MAX_ACTION_MINUTES
+        log_count <= 5 && self.minutes() <= MAX_MINUTES
     }
 
     fn minutes(&self) -> u64 {
@@ -119,7 +121,7 @@ impl Action {
 impl SingleAction {
     fn valid(&self) -> bool {
         match self {
-            Self::AddTime { minutes } => (1..=MAX_ACTION_MINUTES).contains(minutes),
+            Self::AddTime { minutes } => (1..=MAX_MINUTES).contains(minutes),
             Self::Freeze {} | Self::HideTimer {} => true,
             Self::CustomLogs { logs } => {
                 (1..=5).contains(&logs.len())
@@ -153,6 +155,9 @@ impl SingleAction {
 impl Policy {
     pub(crate) fn valid(&self) -> bool {
         self.grace_minutes <= 1440
+            && self
+                .max_added_minutes_per_night
+                .is_none_or(|minutes| minutes <= MAX_MINUTES)
             && self.entities.len() <= 16
             && self
                 .entities
@@ -314,8 +319,16 @@ impl Evaluator {
         }
         let claim_dir = directory.to_owned();
         let claim_lock = lock.to_owned();
+        let max_night_minutes = policy.max_added_minutes_per_night;
         let attempt = match tokio::task::spawn_blocking(move || {
-            claims::claim(&claim_dir, &claim_lock, night, &candidates, Utc::now())
+            claims::claim(
+                &claim_dir,
+                &claim_lock,
+                night,
+                &candidates,
+                max_night_minutes,
+                Utc::now(),
+            )
         })
         .await
         {

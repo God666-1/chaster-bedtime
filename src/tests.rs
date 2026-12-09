@@ -962,10 +962,10 @@ mod home_assistant {
 
     #[test]
     fn validates_custom_logs_and_flat_sequences_for_either_cadence() {
-        use crate::{claims::MAX_ACTION_MINUTES, enforcement::Policy};
+        use crate::{claims::MAX_MINUTES, enforcement::Policy};
         let valid = |action: Value| {
-            let policy = json!({"enabled":true,"entities":["light.a"],"graceMinutes":0,
-                "once":action,"repeat":{"intervalMinutes":15,"action":action}});
+            let policy = json!({"enabled":true,"entities":[],"graceMinutes":0,
+                "once":action,"repeat":{"intervalMinutes":5,"action":action}});
             serde_json::from_value::<Policy>(policy).is_ok_and(|p| p.valid())
         };
         let logs = |title: &str, description: &str, count: usize| json!({"type":"customLogs","logs":vec![json!({"title":title,"description":description});count]});
@@ -975,9 +975,10 @@ mod home_assistant {
         let hide = json!({"type":"hideTimer"});
         assert!(valid(logs(&"a".repeat(80), &"b".repeat(200), 5)));
         assert!(valid(logs(&"😀".repeat(40), "literal text", 1)));
+        assert!(valid(add_time(120)));
         assert!(valid(sequence(vec![
             logs("A", "B", 2),
-            add_time(MAX_ACTION_MINUTES),
+            add_time(MAX_MINUTES),
             logs("C", "D", 3)
         ])));
         for action in [
@@ -1001,12 +1002,19 @@ mod home_assistant {
             sequence(vec![freeze.clone(), freeze.clone()]),
             sequence(vec![hide.clone(), hide.clone()]),
             sequence(vec![add_time(1), add_time(2)]),
-            sequence(vec![add_time(MAX_ACTION_MINUTES + 1)]),
+            sequence(vec![add_time(MAX_MINUTES + 1)]),
             sequence(vec![logs("A", "B", 3), logs("C", "D", 3)]),
             sequence(vec![freeze, hide, add_time(1), logs("A", "B", 1)]),
         ] {
             assert!(!valid(action.clone()), "accepted {action}");
         }
+        assert!(
+            !serde_json::from_value::<Policy>(json!({
+                "enabled":true,"entities":[],"graceMinutes":0,
+                "once":null,"repeat":{"intervalMinutes":4,"action":{"type":"freeze"}}
+            }))
+            .is_ok_and(|p| p.valid())
+        );
     }
 
     #[tokio::test]
@@ -1250,37 +1258,50 @@ mod home_assistant {
         let night = start.date_naive();
         let next = night.succ_opt().unwrap();
         let at = |minutes| start + TimeDelta::minutes(minutes);
-        let reserve = |lock, date, minutes, cadence, cost| {
-            claim(&directory.0, lock, date, &[(cadence, cost)], at(minutes)).unwrap()
+        let reserve = |lock, date, minutes, cadence, cost, cap| {
+            claim(
+                &directory.0,
+                lock,
+                date,
+                &[(cadence, cost)],
+                cap,
+                at(minutes),
+            )
+            .unwrap()
         };
         let repeat = |interval_minutes| Cadence::Repeat { interval_minutes };
-        let first = reserve("one", night, 0, repeat(60), 30).unwrap();
+        let first = reserve("one", night, 0, repeat(60), 45, Some(90)).unwrap();
         confirm(&directory.0, "one", first, at(1)).unwrap();
         // Every call reopens the ledger. Policy edits cannot shorten the old spacing,
         // including changing the active bedtime date or changing the cadence to once.
         for (date, cadence, minutes) in [
-            (night, repeat(15), 60),
+            (night, repeat(5), 60),
             (next, Cadence::Once, 60),
             (night, repeat(90), 90),
-            (night, repeat(15), -1),
+            (night, repeat(5), -1),
         ] {
-            assert!(reserve("one", date, minutes, cadence, 30).is_none());
+            assert!(reserve("one", date, minutes, cadence, 45, Some(90)).is_none());
         }
-        let second = reserve("one", night, 61, repeat(15), 30).unwrap();
+        let second = reserve("one", night, 61, repeat(5), 45, Some(90)).unwrap();
         confirm(&directory.0, "one", second, at(61)).unwrap();
-        assert!(reserve("one", night, 76, Cadence::Once, 1).is_none());
-        assert!(reserve("one", night, 76, repeat(15), 1).is_none());
-        let third = reserve("one", night, 76, repeat(15), 0).unwrap();
-        confirm(&directory.0, "one", third, at(76)).unwrap();
-        assert!(reserve("one", night, 91, repeat(15), 0).is_none());
-        let once = reserve("one", night, 91, Cadence::Once, 0).unwrap();
-        confirm(&directory.0, "one", once, at(91)).unwrap();
-        assert!(reserve("one", night, 106, Cadence::Once, 0).is_none());
-        assert!(reserve("one", next, 106, Cadence::Once, 30).is_some());
-        assert!(reserve("two", night, 0, repeat(15), 30).is_some());
+        // Night cap (90) reached: time-adding actions stop, zero-minute actions still run,
+        // and repeat count is unbounded.
+        assert!(reserve("one", night, 66, Cadence::Once, 1, Some(90)).is_none());
+        assert!(reserve("one", night, 66, repeat(5), 1, Some(90)).is_none());
+        for i in 0..4 {
+            let t = 66 + i * 5;
+            let extra = reserve("one", night, t, repeat(5), 0, Some(90)).unwrap();
+            confirm(&directory.0, "one", extra, at(t)).unwrap();
+        }
+        let once = reserve("one", night, 86, Cadence::Once, 0, Some(90)).unwrap();
+        confirm(&directory.0, "one", once, at(86)).unwrap();
+        assert!(reserve("one", night, 91, Cadence::Once, 0, Some(90)).is_none());
+        // Unlimited nightly cap (None) allows exceeding 90 across nights or on a single night.
+        assert!(reserve("one", next, 91, Cadence::Once, 120, None).is_some());
+        assert!(reserve("two", night, 0, repeat(5), 60, None).is_some());
         // A failed or interrupted attempt (no confirmation) also blocks the other cadence.
-        assert!(reserve("two", night, 60, repeat(15), 30).is_none());
-        assert!(reserve("two", night, 60, Cadence::Once, 0).is_none());
+        assert!(reserve("two", night, 60, repeat(5), 60, None).is_none());
+        assert!(reserve("two", night, 60, Cadence::Once, 0, None).is_none());
     }
 
     #[test]
@@ -1295,6 +1316,7 @@ mod home_assistant {
                 "one",
                 now.date_naive(),
                 &[(Cadence::Once, 5)],
+                None,
                 now
             )
             .is_err()

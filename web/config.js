@@ -244,7 +244,7 @@ function createActionEditor(cadence) {
     const minutes = document.createElement('input');
     minutes.type = 'number';
     minutes.min = '1';
-    minutes.max = '30';
+    minutes.max = '525600';
     minutes.required = true;
     minutes.value = action.minutes ?? 5;
     amount.append(minutes);
@@ -324,6 +324,7 @@ function loadPunishments(allowed, policy) {
   punishmentField('enabled').checked = policy?.enabled === true;
   if (policy) {
     punishmentField('grace').value = policy.graceMinutes;
+    punishmentField('max-night-minutes').value = policy.maxAddedMinutesPerNight ?? '';
     const loadAction = (cadence, action) => {
       punishmentField(cadence).checked = !!action;
       if (action) actionEditors[cadence].load(action);
@@ -338,14 +339,20 @@ function readPunishments() {
   if (punishmentSection.hidden) return undefined;
   if (!punishmentField('enabled').checked) {
     // Allow turning actions off even if the visible settings were edited to invalid values.
-    const { graceMinutes = Number(punishmentField('grace').defaultValue), once = null, repeat = null } = savedPunishmentPolicy ?? {};
-    return { enabled: false, entities: [], graceMinutes, once, repeat };
+    const { graceMinutes = Number(punishmentField('grace').defaultValue), maxAddedMinutesPerNight = null, once = null, repeat = null } = savedPunishmentPolicy ?? {};
+    return {
+      enabled: false, entities: [], graceMinutes,
+      ...(maxAddedMinutesPerNight !== null ? { maxAddedMinutesPerNight } : {}),
+      once, repeat,
+    };
   }
   const readAction = cadence => actionEditors[cadence].read();
+  const maxNightRaw = punishmentField('max-night-minutes').value.trim();
   return {
     enabled: true,
     entities: [],
     graceMinutes: Number(punishmentField('grace').value),
+    ...(maxNightRaw !== '' ? { maxAddedMinutesPerNight: Number(maxNightRaw) } : {}),
     once: punishmentField('once').checked ? readAction('once') : null,
     repeat: punishmentField('repeat').checked ? { intervalMinutes: Number(punishmentField('interval').value), action: readAction('repeat') } : null,
   };

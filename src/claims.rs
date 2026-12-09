@@ -8,11 +8,10 @@ use std::{
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const MAX_ACTION_MINUTES: u64 = 30;
-pub(crate) const MIN_REPEAT_MINUTES: u64 = 15;
+pub(crate) const MAX_MINUTES: u64 = 525_600;
+pub(crate) const MIN_REPEAT_MINUTES: u64 = 5;
 pub(crate) const MAX_REPEAT_MINUTES: u64 = 1440;
-const MAX_NIGHT_MINUTES: u64 = 60;
-const MAX_NIGHT_REPEATS: usize = 3;
+const RETENTION_DAYS: i32 = 14;
 const MAX_LEDGER_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -98,7 +97,7 @@ impl Ledger {
             Err(error) => return Err(error),
         };
         if attempts.iter().any(|attempt| {
-            attempt.minutes > MAX_ACTION_MINUTES
+            attempt.minutes > MAX_MINUTES
                 || !attempt.cadence.valid()
                 || attempt.confirmed_at_ms.is_some_and(|at| at < attempt.at_ms)
         }) {
@@ -139,32 +138,45 @@ pub(crate) fn claim(
     lock: &str,
     night: NaiveDate,
     candidates: &[(Cadence, u64)],
+    max_night_minutes: Option<u64>,
     now: DateTime<Utc>,
 ) -> io::Result<Option<Attempt>> {
+    if max_night_minutes.is_some_and(|limit| limit > MAX_MINUTES) {
+        return Err(invalid());
+    }
     let mut ledger = Ledger::open(directory, lock)?;
     let night = night.num_days_from_ce();
+    // Keep recent nights so unbounded repeats do not fill the ledger over long locks.
+    let cutoff = night - RETENTION_DAYS;
+    if ledger.attempts.len() > 1 {
+        let last_index = ledger.attempts.len() - 1;
+        let mut index = 0;
+        ledger.attempts.retain(|attempt| {
+            let keep = index == last_index || attempt.night >= cutoff;
+            index += 1;
+            keep
+        });
+    }
     let now_ms = now.timestamp_millis();
-    let (mut once, mut repeats, mut minutes) = (false, 0, 0);
+    let (mut once, mut minutes) = (false, 0u64);
     for attempt in ledger.attempts.iter().filter(|a| a.night == night) {
         if attempt.confirmed_at_ms.is_none() {
             // Do not automatically continue this night after an uncertain or failed request.
             return Ok(None);
         }
-        match attempt.cadence {
-            Cadence::Once => once = true,
-            Cadence::Repeat { .. } => repeats += 1,
+        if matches!(attempt.cadence, Cadence::Once) {
+            once = true;
         }
-        minutes += attempt.minutes;
+        minutes = minutes.saturating_add(attempt.minutes);
     }
     for &(cadence, cost) in candidates {
-        if cost > MAX_ACTION_MINUTES || !cadence.valid() {
+        if cost > MAX_MINUTES || !cadence.valid() {
             return Err(invalid());
         }
-        let spent = match cadence {
-            Cadence::Once => once,
-            Cadence::Repeat { .. } => repeats >= MAX_NIGHT_REPEATS,
-        };
-        if spent || minutes + cost > MAX_NIGHT_MINUTES {
+        let spent = matches!(cadence, Cadence::Once) && once;
+        let over_budget =
+            max_night_minutes.is_some_and(|limit| cost > 0 && minutes.saturating_add(cost) > limit);
+        if spent || over_budget {
             continue;
         }
         if ledger.attempts.last().is_some_and(|last| {

@@ -32,7 +32,7 @@ function setup({ schedule = null, secret = null, canManageSecret = false, canMan
     'status', 'schedule', 'weekdays', 'overrides', 'add', 'timezone',
     'secret-section', 'secret-unavailable', 'secret', 'generate-secret',
     'punishments', 'punishment-enabled', 'punishment-settings',
-    'punishment-grace', 'punishment-interval',
+    'punishment-grace', 'punishment-max-night-minutes', 'punishment-interval',
     ...['once', 'repeat'].flatMap(cadence => ['', '-settings'].map(suffix => `punishment-${cadence}${suffix}`)),
   ]) {
     const tag = html.match(new RegExp(`<([\\w-]+)\\b[^>]*\\bid="${id}"[^>]*>`));
@@ -211,17 +211,18 @@ test('explicitly enabling real actions requires at least one cadence and removes
 });
 
 test('each punishment action round-trips independently for both cadences', async () => {
-  const actions = [{ type: 'addTime', minutes: 7 }, { type: 'freeze' }, { type: 'hideTimer' }];
+  const actions = [{ type: 'addTime', minutes: 90 }, { type: 'freeze' }, { type: 'hideTimer' }];
   for (const [index, once] of actions.entries()) {
     const repeat = actions[(index + 1) % actions.length];
     const punishmentPolicy = {
-      enabled: true, entities: [], graceMinutes: 0,
-      once, repeat: { intervalMinutes: 15, action: repeat },
+      enabled: true, entities: [], graceMinutes: 0, maxAddedMinutesPerNight: 180,
+      once, repeat: { intervalMinutes: 5, action: repeat },
     };
     const env = setup({ canManagePunishments: true, punishmentPolicy });
     await tick();
     assert.equal(punishmentInput(env, 'enabled').checked, true);
-    assert.equal(punishmentInput(env, 'interval').value, '15');
+    assert.equal(punishmentInput(env, 'max-night-minutes').value, '180');
+    assert.equal(punishmentInput(env, 'interval').value, '5');
     assert.equal(punishmentInput(env, 'interval').disabled, false);
     for (const [cadence, action] of [['once', once], ['repeat', repeat]]) {
       assert.equal(punishmentInput(env, cadence).checked, true);
