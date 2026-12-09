@@ -390,6 +390,9 @@ mod home_assistant {
         log_status: StatusCode,
         actions: Vec<(String, Value)>,
         action_status: StatusCode,
+        writes: Vec<Value>,
+        write_statuses: std::collections::VecDeque<StatusCode>,
+        change_schedule_after_write: bool,
         pages: Option<Vec<Value>>,
     }
     impl Mock {
@@ -403,6 +406,9 @@ mod home_assistant {
                 log_status: StatusCode::CREATED,
                 actions: vec![],
                 action_status: StatusCode::CREATED,
+                writes: vec![],
+                write_statuses: Default::default(),
+                change_schedule_after_write: false,
                 pages: None,
             })))
         }
@@ -455,13 +461,15 @@ mod home_assistant {
         Json(body): Json<Value>,
     ) -> StatusCode {
         auth(&headers);
-        assert_eq!(
-            body,
-            json!({"title":"bedtime violated","description":"Light turned on during nighttime.","role":"extension"})
-        );
+        assert_eq!(body["role"], "extension");
         let mut data = mock.0.lock().unwrap();
-        data.logs.push((id, body));
-        data.log_status
+        data.logs.push((id.clone(), body.clone()));
+        if body
+            == json!({"title":"bedtime violated","description":"Light turned on during nighttime.","role":"extension"})
+        {
+            return data.log_status;
+        }
+        record_write(&mut data, &id, body).unwrap_or(data.log_status)
     }
     async fn action(
         State(mock): State<Mock>,
@@ -471,8 +479,15 @@ mod home_assistant {
     ) -> StatusCode {
         auth(&headers);
         let mut data = mock.0.lock().unwrap();
-        data.actions.push((id, body));
-        data.action_status
+        data.actions.push((id.clone(), body.clone()));
+        record_write(&mut data, &id, body).unwrap_or(data.action_status)
+    }
+    fn record_write(data: &mut Data, id: &str, body: Value) -> Option<StatusCode> {
+        data.writes.push(body);
+        if data.change_schedule_after_write {
+            data.configs.get_mut(id).unwrap()["bedtime"] = schedule(false);
+        }
+        data.write_statuses.pop_front()
     }
     async fn config_get(State(mock): State<Mock>, headers: HeaderMap) -> Json<Value> {
         auth(&headers);
@@ -876,6 +891,173 @@ mod home_assistant {
     impl Drop for ClaimDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample_custom_logs() -> Value {
+        json!({"type":"customLogs","logs":[
+            {"title":"A","description":"First log"},
+            {"title":"B","description":"Second log"}
+        ]})
+    }
+
+    fn sample_sequence() -> Value {
+        json!({"type":"sequence","actions":[
+            {"type":"addTime","minutes":5}, sample_custom_logs(), {"type":"freeze"}
+        ]})
+    }
+
+    async fn exercise_sequence(
+        action: Value,
+        statuses: impl IntoIterator<Item = StatusCode>,
+        change_schedule: bool,
+    ) -> (Vec<Value>, Value) {
+        use crate::enforcement::Evaluator;
+        use std::time::Instant;
+        let (chaster, mock, server) = setup_chaster().await;
+        let app = app(chaster.clone());
+        let directory = ClaimDir::new();
+        let policy = json!({"enabled":true,"entities":["light.a"],"graceMinutes":0,"once":action,"repeat":null});
+        let response = post_json(&app, "/api/configuration/save", json!({"configurationToken":"token","schedule":schedule(true),"punishmentPolicy":policy})).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            mock.0.lock().unwrap().configs["one"]["punishmentPolicy"],
+            policy
+        );
+        assert_eq!(
+            event(&app, "one", "light.a", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        {
+            let mut data = mock.0.lock().unwrap();
+            data.write_statuses.extend(statuses);
+            data.change_schedule_after_write = change_schedule;
+        }
+        let epoch = Instant::now();
+        let mut evaluator = Evaluator::default();
+        evaluator
+            .evaluate(&chaster, "one", "one", epoch, &directory.0)
+            .await;
+        let writes = {
+            let mut data = mock.0.lock().unwrap();
+            data.change_schedule_after_write = false;
+            data.configs.get_mut("one").unwrap()["bedtime"] = schedule(true);
+            data.writes.clone()
+        };
+        // Neither another evaluation nor a fresh worker can replay the claim.
+        evaluator
+            .evaluate(&chaster, "one", "one", epoch, &directory.0)
+            .await;
+        Evaluator::default()
+            .evaluate(&chaster, "one", "one", epoch, &directory.0)
+            .await;
+        assert_eq!(mock.0.lock().unwrap().writes, writes);
+        let ledger: Value =
+            serde_json::from_slice(&std::fs::read(directory.0.join("live-v1_one.json")).unwrap())
+                .unwrap();
+        assert_eq!(ledger.as_array().unwrap().len(), 1);
+        server.abort();
+        (writes, ledger[0].clone())
+    }
+
+    #[test]
+    fn validates_custom_logs_and_flat_sequences_for_either_cadence() {
+        use crate::{claims::MAX_ACTION_MINUTES, enforcement::Policy};
+        let valid = |action: Value| {
+            let policy = json!({"enabled":true,"entities":["light.a"],"graceMinutes":0,
+                "once":action,"repeat":{"intervalMinutes":15,"action":action}});
+            serde_json::from_value::<Policy>(policy).is_ok_and(|p| p.valid())
+        };
+        let logs = |title: &str, description: &str, count: usize| json!({"type":"customLogs","logs":vec![json!({"title":title,"description":description});count]});
+        let sequence = |actions: Vec<Value>| json!({"type":"sequence","actions":actions});
+        let add_time = |minutes| json!({"type":"addTime","minutes":minutes});
+        let freeze = json!({"type":"freeze"});
+        let hide = json!({"type":"hideTimer"});
+        assert!(valid(logs(&"a".repeat(80), &"b".repeat(200), 5)));
+        assert!(valid(logs(&"😀".repeat(40), "literal text", 1)));
+        assert!(valid(sequence(vec![
+            logs("A", "B", 2),
+            add_time(MAX_ACTION_MINUTES),
+            logs("C", "D", 3)
+        ])));
+        for action in [
+            logs("A", "B", 0),
+            logs("A", "B", 6),
+            logs("", "B", 1),
+            logs("A", "  ", 1),
+            logs("  ", "B", 1),
+            logs("A", "", 1),
+            logs(&"a".repeat(81), "B", 1),
+            logs("A", &"b".repeat(201), 1),
+            logs(&"😀".repeat(41), "B", 1),
+            logs("%USER% did this", "B", 1),
+            logs("A", "\0", 1),
+            logs("A", "[link](https://example.com)", 1),
+            logs("<b>Title</b>", "B", 1),
+            json!({"type":"customLogs","logs":[{"title":"A","description":"B","role":"wearer"}]}),
+            json!({"type":"customLogs","logs":[{"title":"A"}]}),
+            sequence(vec![]),
+            sequence(vec![sequence(vec![freeze.clone()])]),
+            sequence(vec![freeze.clone(), freeze.clone()]),
+            sequence(vec![hide.clone(), hide.clone()]),
+            sequence(vec![add_time(1), add_time(2)]),
+            sequence(vec![add_time(MAX_ACTION_MINUTES + 1)]),
+            sequence(vec![logs("A", "B", 3), logs("C", "D", 3)]),
+            sequence(vec![freeze, hide, add_time(1), logs("A", "B", 1)]),
+        ] {
+            assert!(!valid(action.clone()), "accepted {action}");
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_logs_and_mixed_sequence_post_in_order_and_confirm_once() {
+        let expected_logs = [
+            json!({"title":"A","description":"First log","role":"extension"}),
+            json!({"title":"B","description":"Second log","role":"extension"}),
+        ];
+        let (writes, claim) = exercise_sequence(sample_custom_logs(), [], false).await;
+        assert_eq!(writes, expected_logs);
+        assert_eq!(claim["minutes"], 0);
+        assert!(claim["confirmed_at_ms"].is_i64());
+
+        let (writes, claim) = exercise_sequence(sample_sequence(), [], false).await;
+        assert_eq!(writes.len(), 4);
+        assert_eq!(
+            writes[0],
+            json!({"action":{"name":"add_time","params":300}})
+        );
+        assert_eq!(writes[1..3], expected_logs);
+        assert_eq!(writes[3], json!({"action":{"name":"freeze"}}));
+        assert_eq!(claim["minutes"], 5);
+        assert!(claim["confirmed_at_ms"].is_i64());
+    }
+
+    #[tokio::test]
+    async fn partial_sequence_is_never_replayed_or_confirmed() {
+        for (action, statuses, change_schedule, count) in [
+            (
+                sample_custom_logs(),
+                vec![StatusCode::CREATED, StatusCode::INTERNAL_SERVER_ERROR],
+                false,
+                2,
+            ),
+            (
+                sample_sequence(),
+                vec![StatusCode::CREATED, StatusCode::BAD_REQUEST],
+                false,
+                2,
+            ),
+            (
+                sample_sequence(),
+                vec![StatusCode::SERVICE_UNAVAILABLE],
+                false,
+                1,
+            ),
+            (sample_sequence(), vec![], true, 1),
+        ] {
+            let (writes, claim) = exercise_sequence(action, statuses, change_schedule).await;
+            assert_eq!(writes.len(), count);
+            assert!(claim["confirmed_at_ms"].is_null());
         }
     }
 

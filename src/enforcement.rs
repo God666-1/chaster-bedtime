@@ -39,35 +39,114 @@ struct Repeat {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(untagged)]
 enum Action {
+    Single(SingleAction),
+    Sequence(Sequence),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum Sequence {
+    Sequence { actions: Vec<SingleAction> },
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum SingleAction {
     AddTime { minutes: u64 },
     Freeze {},
     HideTimer {},
+    CustomLogs { logs: Vec<CustomLog> },
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CustomLog {
+    title: String,
+    description: String,
+}
+
+fn valid_log_text(text: &str, max: usize) -> bool {
+    !text.trim().is_empty()
+        && text.encode_utf16().count() <= max
+        && !text.chars().any(char::is_control)
+        // Chaster renders Markdown links in descriptions. For literal text, also
+        // disallow HTML/autolink delimiters rather than sending markup downstream.
+        && !text.contains(['[', ']', '<', '>'])
+        // Chaster interpolates this placeholder rather than displaying it literally.
+        && !text.contains("%USER%")
+}
+
+type Write = (&'static [&'static str], Value);
+
 impl Action {
+    fn actions(&self) -> &[SingleAction] {
+        match self {
+            Self::Single(action) => std::slice::from_ref(action),
+            Self::Sequence(Sequence::Sequence { actions }) => actions,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        let actions = self.actions();
+        if !(1..=3).contains(&actions.len()) || !actions.iter().all(SingleAction::valid) {
+            return false;
+        }
+        let mut log_count = 0;
+        for (i, action) in actions.iter().enumerate() {
+            if let SingleAction::CustomLogs { logs } = action {
+                log_count += logs.len();
+            } else if actions[..i]
+                .iter()
+                .any(|previous| std::mem::discriminant(previous) == std::mem::discriminant(action))
+            {
+                return false;
+            }
+        }
+        log_count <= 5 && self.minutes() <= MAX_ACTION_MINUTES
+    }
+
+    fn minutes(&self) -> u64 {
+        self.actions().iter().map(SingleAction::minutes).sum()
+    }
+
+    fn writes(&self) -> impl Iterator<Item = Write> + '_ {
+        self.actions().iter().flat_map(SingleAction::writes)
+    }
+}
+
+impl SingleAction {
     fn valid(&self) -> bool {
         match self {
             Self::AddTime { minutes } => (1..=MAX_ACTION_MINUTES).contains(minutes),
             Self::Freeze {} | Self::HideTimer {} => true,
+            Self::CustomLogs { logs } => {
+                (1..=5).contains(&logs.len())
+                    && logs.iter().all(|log| {
+                        valid_log_text(&log.title, 80) && valid_log_text(&log.description, 200)
+                    })
+            }
         }
     }
 
     fn minutes(&self) -> u64 {
         match self {
             Self::AddTime { minutes } => *minutes,
-            Self::Freeze {} | Self::HideTimer {} => 0,
+            Self::Freeze {} | Self::HideTimer {} | Self::CustomLogs { .. } => 0,
         }
     }
 
-    fn body(&self) -> Value {
+    fn writes(&self) -> Vec<Write> {
         let action = match self {
             Self::AddTime { minutes } => json!({"name": "add_time", "params": minutes * 60}),
             Self::Freeze {} => json!({"name": "freeze"}),
             Self::HideTimer {} => json!({"name": "set_display_remaining_time", "params": false}),
+            Self::CustomLogs { logs } => return logs.iter().map(|log| -> Write {
+                (&["logs", "custom"], json!({"title": log.title, "description": log.description, "role": "extension"}))
+            }).collect(),
         };
-        json!({ "action": action })
+        vec![(&["action"], json!({ "action": action }))]
     }
 }
 
@@ -212,18 +291,18 @@ impl Evaluator {
         }
         // Re-verify upstream immediately before committing a due reservation. Never hold
         // the light mutex while awaiting disk I/O or an upstream response in this worker.
-        let latest = verified_config(chaster, lock, id).await?;
-        if [
-            "bedtime",
-            "punishmentPolicy",
-            "homeAssistantSecretEncrypted",
-        ]
-        .iter()
-        .any(|key| latest[key] != config[key])
-        {
+        let unchanged = |latest: &Value| {
+            ![
+                "bedtime",
+                "punishmentPolicy",
+                "homeAssistantSecretEncrypted",
+            ]
+            .iter()
+            .any(|key| latest[key] != config[key])
+        };
+        if !unchanged(&verified_config(chaster, lock, id).await?) {
             return None;
         }
-        let url = session_url(chaster, id, &["action"]).ok()?;
         let developer = chaster.developer_token.as_deref()?;
         let mut candidates = Vec::with_capacity(2);
         if due.once {
@@ -259,12 +338,11 @@ impl Evaluator {
             }
             Cadence::Repeat { .. } => &policy.repeat.as_ref()?.action,
         };
-        let request = chaster
-            .client
-            .post(url)
-            .bearer_auth(developer)
-            .json(&action.body());
-        {
+        for (index, (path, body)) in action.writes().enumerate() {
+            let url = session_url(chaster, id, path).ok()?;
+            if index != 0 && !unchanged(&verified_config(chaster, lock, id).await?) {
+                return None;
+            }
             let states = chaster.light_states.lock().await;
             let dispatch_at = Instant::now();
             if dispatch_at.duration_since(now) > TICK
@@ -275,14 +353,27 @@ impl Evaluator {
                 // Keep the reservation even if we skip dispatch; no automatic recovery.
                 return None;
             }
-            if matches!(attempt.cadence, Cadence::Repeat { .. }) {
+            if index == 0 && matches!(attempt.cadence, Cadence::Repeat { .. }) {
                 run.timing.claim_repeat(dispatch_at.duration_since(epoch));
             }
+            drop(states);
+            // A state change may race with dispatch. Only confirm the durable
+            // reservation after every write returns the expected receipt.
+            let result = chaster
+                .client
+                .post(url)
+                .bearer_auth(developer)
+                .json(&body)
+                .send()
+                .await;
+            if !result.is_ok_and(|response| response.status() == StatusCode::CREATED) {
+                eprintln!(
+                    "bedtime punishment: action not confirmed; no further action for this night"
+                );
+                return Some(());
+            }
         }
-        // This is a snapshot, not an atomic check-and-action: a light update, lock
-        // status/configuration change, or wake-up may race with dispatch or receipt.
-        let result = request.send().await;
-        if result.is_ok_and(|response| response.status() == StatusCode::CREATED) {
+        {
             let directory = directory.to_owned();
             let lock = lock.to_owned();
             let confirmed_at = Utc::now();
@@ -300,8 +391,6 @@ impl Evaluator {
                     "bedtime punishment: Chaster confirmed the action but its receipt could not be recorded"
                 );
             }
-        } else {
-            eprintln!("bedtime punishment: action not confirmed; no further action for this night");
         }
         Some(())
     }
