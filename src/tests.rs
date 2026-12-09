@@ -72,6 +72,7 @@ async fn session_lookup_authenticates_and_returns_only_role() {
                         StatusCode::OK,
                         r#"{"role":"wearer","session":{"lock":{"endDate":"private"}}}"#,
                     ),
+                    "holder" => (StatusCode::OK, r#"{"role":"keyholder","session":{"lock":{"_id":"private"}}}"#),
                     "expired" => (StatusCode::NOT_FOUND, "upstream-only details"),
                     _ => (StatusCode::INTERNAL_SERVER_ERROR, "upstream-only details"),
                 }
@@ -89,6 +90,13 @@ async fn session_lookup_authenticates_and_returns_only_role() {
     assert_eq!(
         to_bytes(verified.into_body(), 1024).await.unwrap(),
         r#"{"role":"wearer"}"#
+    );
+
+    let holder = lookup(app.clone(), r#"{"mainToken":"holder"}"#).await;
+    assert_eq!(holder.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(holder.into_body(), 1024).await.unwrap(),
+        r#"{"role":"keyholder"}"#
     );
 
     let expired = lookup(app.clone(), r#"{"mainToken":"expired"}"#).await;
@@ -120,7 +128,7 @@ async fn configuration_roundtrip_uses_wrapped_body_and_hides_context() {
                 headers[header::AUTHORIZATION],
                 "Bearer developer-test-token"
             );
-            Json(serde_json::json!({"config":{"other":42},"user":"private","sessionId":"private"}))
+            Json(serde_json::json!({"config":{"other":42},"user":"private","sessionId":null,"role":"wearer","extensionSlug":"bedtime"}))
         })
         .put(
             move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
@@ -241,10 +249,9 @@ mod home_assistant {
     }
     impl Mock {
         fn new() -> Self {
-            let encrypted = crypto::encrypt(&[7; 32], SECRET).unwrap();
-            let config = json!({"bedtime":schedule(true), "homeAssistantSecretEncrypted":encrypted, "other":42});
+            let config = |id| json!({"bedtime":schedule(true), "homeAssistantSecretEncrypted":crypto::encrypt(&[7; 32], id, SECRET).unwrap(), "other":42});
             Self(Arc::new(Mutex::new(Data {
-                configs: [("one".into(), config.clone()), ("two".into(), config)].into(),
+                configs: [("one".into(), config("one")), ("two".into(), config("two"))].into(),
                 searches: vec![],
                 gets: vec![],
                 logs: vec![],
@@ -291,7 +298,7 @@ mod home_assistant {
         let mut data = mock.0.lock().unwrap();
         data.gets.push(id.clone());
         Json(
-            json!({"session":{"sessionId":id,"slug":"bedtime","lock":{"_id":id,"status":"locked"},"config":data.configs[&id]}}),
+            json!({"session":{"sessionId":id,"slug":"bedtime","lock":{"_id":id,"status":"locked","keyholder":{"_id":"holder"}},"config":data.configs[&id]}}),
         )
     }
     async fn log(
@@ -311,7 +318,9 @@ mod home_assistant {
     }
     async fn config_get(State(mock): State<Mock>, headers: HeaderMap) -> Json<Value> {
         auth(&headers);
-        Json(json!({"config":mock.0.lock().unwrap().configs["one"],"user":"private"}))
+        Json(
+            json!({"config":mock.0.lock().unwrap().configs["one"],"user":"holder","role":"keyholder","extensionSlug":"bedtime","sessionId":"one"}),
+        )
     }
     async fn config_put(
         State(mock): State<Mock>,
@@ -374,17 +383,23 @@ mod home_assistant {
 
     #[test]
     fn authenticated_encryption_rejects_corruption_and_wrong_keys() {
-        let first = crypto::encrypt(&[7; 32], SECRET).unwrap();
-        let second = crypto::encrypt(&[7; 32], SECRET).unwrap();
+        let first = crypto::encrypt(&[7; 32], "one", SECRET).unwrap();
+        let second = crypto::encrypt(&[7; 32], "one", SECRET).unwrap();
         assert_ne!(first, second);
         assert!(!first.contains(SECRET));
-        assert_eq!(crypto::decrypt(&[7; 32], &first).as_deref(), Some(SECRET));
-        assert!(crypto::decrypt(&[8; 32], &first).is_none());
+        assert_eq!(
+            crypto::decrypt(&[7; 32], "one", &first).as_deref(),
+            Some(SECRET)
+        );
+        assert!(crypto::decrypt(&[8; 32], "one", &first).is_none());
+        assert!(crypto::decrypt(&[7; 32], "two", &first).is_none());
         let mut tampered = first.into_bytes();
         let last = tampered.len() - 1;
         tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
-        assert!(crypto::decrypt(&[7; 32], std::str::from_utf8(&tampered).unwrap()).is_none());
-        assert!(crypto::decrypt(&[7; 32], "v2:00:00").is_none());
+        assert!(
+            crypto::decrypt(&[7; 32], "one", std::str::from_utf8(&tampered).unwrap()).is_none()
+        );
+        assert!(crypto::decrypt(&[7; 32], "one", "v2:00:00").is_none());
         assert!(crypto::parse_key(&"ab".repeat(32)).is_some());
         assert!(crypto::parse_key(&"AB".repeat(32)).is_none());
     }
@@ -403,7 +418,7 @@ mod home_assistant {
         let encrypted = saved["homeAssistantSecretEncrypted"].as_str().unwrap();
         assert!(!saved.to_string().contains(OTHER_SECRET));
         assert_eq!(
-            crypto::decrypt(&[7; 32], encrypted).as_deref(),
+            crypto::decrypt(&[7; 32], "one", encrypted).as_deref(),
             Some(OTHER_SECRET)
         );
         assert_eq!(saved["other"], 42);
@@ -442,6 +457,88 @@ mod home_assistant {
         assert!(!body.contains("homeAssistantSecretEncrypted"));
         assert!(!body.contains("v1:"));
         auth_server.abort();
+        server.abort();
+    }
+
+    // Partial mock responses exercise the server's authorization contract; they do not
+    // establish that the live Chaster API uses these exact response shapes.
+    #[tokio::test]
+    async fn configuration_authorization_and_session_binding_fail_closed() {
+        let ciphertext = crypto::encrypt(&[7; 32], "one", SECRET).unwrap();
+        let mock = Router::new()
+            .route("/config/{token}", get(move |Path(token): Path<String>| {
+                let ciphertext = ciphertext.clone();
+                async move {
+                    let role = if token == "wearer" { "wearer" } else { "keyholder" };
+                    let user = if token == "wrong-user" { "other" } else { "holder" };
+                    let id = if token == "pre" { Value::Null } else if token == "cross" { json!("two") } else { json!("one") };
+                    Json(json!({"config":{"homeAssistantSecretEncrypted":ciphertext},"role":role,"user":user,"extensionSlug":"bedtime","sessionId":id}))
+                }
+            }))
+            .route("/sessions/{id}", get(|Path(id): Path<String>| async move {
+                Json(json!({"session":{"sessionId":id,"slug":"bedtime","lock":{"_id":id,"status":"locked","keyholder":{"_id":"holder"}}}}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let mut chaster = state(
+            Url::parse(&format!("{base}/config/")).unwrap(),
+            Some("developer-test-token".into()),
+        );
+        chaster.extension_sessions_url = Url::parse(&format!("{base}/sessions/")).unwrap();
+        let app = super::app(chaster);
+        for token in ["wearer", "wrong-user"] {
+            for path in ["/api/configuration/load", "/api/configuration/save"] {
+                let body = if path.ends_with("load") {
+                    json!({"configurationToken":token})
+                } else {
+                    json!({"configurationToken":token,"schedule":schedule(false),"secret":SECRET})
+                };
+                assert_eq!(
+                    post_json(&app, path, body).await.status(),
+                    StatusCode::FORBIDDEN,
+                    "{token} {path}"
+                );
+            }
+        }
+        for token in ["pre", "cross"] {
+            let response = post_json(
+                &app,
+                "/api/configuration/load",
+                json!({"configurationToken":token}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert!(body["secret"].is_null());
+        }
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/configuration/save",
+                json!({"configurationToken":"pre","schedule":schedule(false),"secret":SECRET})
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_session_ciphertext_cannot_authenticate_light_events() {
+        let (app, mock, server) = setup().await;
+        let ciphertext =
+            mock.0.lock().unwrap().configs["one"]["homeAssistantSecretEncrypted"].clone();
+        mock.0.lock().unwrap().configs.get_mut("two").unwrap()["homeAssistantSecretEncrypted"] =
+            ciphertext;
+        assert_eq!(
+            event(&app, "two", "light.a", "on", SECRET).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(mock.0.lock().unwrap().logs.is_empty());
         server.abort();
     }
 
@@ -491,7 +588,7 @@ mod home_assistant {
         );
         let data = mock.0.lock().unwrap();
         assert_eq!(data.logs.len(), 4);
-        assert_eq!(data.gets.len(), 9);
+        assert_eq!(data.gets.len(), 17);
         drop(data);
         server.abort();
     }
@@ -499,7 +596,7 @@ mod home_assistant {
     #[tokio::test]
     async fn rotated_secret_and_invalid_schedules_fail_closed() {
         let (app, mock, server) = setup().await;
-        let encrypted = crypto::encrypt(&[7; 32], OTHER_SECRET).unwrap();
+        let encrypted = crypto::encrypt(&[7; 32], "one", OTHER_SECRET).unwrap();
         mock.0.lock().unwrap().configs.get_mut("one").unwrap()["homeAssistantSecretEncrypted"] =
             json!(encrypted);
         assert_eq!(
@@ -531,7 +628,7 @@ mod home_assistant {
         );
         assert_eq!(
             event(&app, "one", "light.a", "on", SECRET).await,
-            StatusCode::NO_CONTENT
+            StatusCode::CONFLICT
         );
         assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
         mock.0.lock().unwrap().log_status = StatusCode::BAD_REQUEST;
@@ -551,9 +648,19 @@ mod home_assistant {
         );
         assert_eq!(
             event(&app, "one", "light.c", "on", SECRET).await,
-            StatusCode::NO_CONTENT
+            StatusCode::CONFLICT
         );
         assert_eq!(mock.0.lock().unwrap().logs.len(), 4);
+        mock.0.lock().unwrap().log_status = StatusCode::CREATED;
+        assert_eq!(
+            event(&app, "one", "light.c", "off", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            event(&app, "one", "light.c", "on", SECRET).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 5);
         server.abort();
     }
 
