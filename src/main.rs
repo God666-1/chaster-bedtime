@@ -64,14 +64,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     eprintln!("Bedtime listening on {}", listener.local_addr()?);
     if let Some(directory) =
-        env::var_os("BEDTIME_DRY_RUN_CLAIM_DIR").filter(|path| !path.is_empty())
+        env::var_os("BEDTIME_PUNISHMENT_CLAIM_DIR").filter(|path| !path.is_empty())
     {
         let directory = std::path::PathBuf::from(directory);
         if !directory.is_dir() {
-            return Err("BEDTIME_DRY_RUN_CLAIM_DIR must be an existing directory".into());
+            return Err("BEDTIME_PUNISHMENT_CLAIM_DIR must be an existing directory".into());
         }
         if chaster.developer_token.is_some() {
-            tokio::spawn(dry_run::run(chaster.clone(), directory));
+            tokio::spawn(enforcement::run(chaster.clone(), directory));
         }
     }
     axum::serve(listener, app(chaster)).await?;
@@ -82,6 +82,7 @@ fn chaster_client() -> Result<Client, reqwest::Error> {
     // Never send credentials or the main token to a redirect target.
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never()) // Never replay a reserved action, even on protocol NACKs.
         .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
@@ -258,11 +259,11 @@ async fn session(
     }
 }
 
+mod claims;
 mod configuration;
 mod crypto;
+mod enforcement;
 mod lights;
-
-mod dry_run;
 mod punishments;
 #[cfg(test)]
 mod tests;

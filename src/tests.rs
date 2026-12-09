@@ -170,7 +170,7 @@ async fn configuration_roundtrip_uses_wrapped_body_and_hides_context() {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         to_bytes(response.into_body(), 1024).await.unwrap(),
-        r#"{"canManageDryRun":false,"canManageSecret":false,"punishmentDryRun":null,"schedule":null,"secret":null}"#
+        r#"{"canManagePunishments":false,"canManageSecret":false,"punishmentPolicy":null,"schedule":null,"secret":null}"#
     );
     let schedule = serde_json::json!({"timezone":"Europe/Berlin","weekdays":["22:00",null,null,null,null,null,null],"wakeups":["07:00",null,null,null,null,null,null],"overrides":[{"date":"2026-12-09","time":null},{"date":"2026-12-10","time":"23:15","wakeup":"07:00"}]});
     let body = serde_json::json!({"configurationToken":"abc","schedule":schedule});
@@ -388,6 +388,8 @@ mod home_assistant {
         gets: Vec<String>,
         logs: Vec<(String, Value)>,
         log_status: StatusCode,
+        actions: Vec<(String, Value)>,
+        action_status: StatusCode,
         pages: Option<Vec<Value>>,
     }
     impl Mock {
@@ -399,6 +401,8 @@ mod home_assistant {
                 gets: vec![],
                 logs: vec![],
                 log_status: StatusCode::CREATED,
+                actions: vec![],
+                action_status: StatusCode::CREATED,
                 pages: None,
             })))
         }
@@ -451,15 +455,24 @@ mod home_assistant {
         Json(body): Json<Value>,
     ) -> StatusCode {
         auth(&headers);
-        if body["title"] != "Bedtime punishment dry run" {
-            assert_eq!(
-                body,
-                json!({"title":"bedtime violated","description":"Light turned on during nighttime.","role":"extension"})
-            );
-        }
+        assert_eq!(
+            body,
+            json!({"title":"bedtime violated","description":"Light turned on during nighttime.","role":"extension"})
+        );
         let mut data = mock.0.lock().unwrap();
         data.logs.push((id, body));
         data.log_status
+    }
+    async fn action(
+        State(mock): State<Mock>,
+        Path(id): Path<String>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> StatusCode {
+        auth(&headers);
+        let mut data = mock.0.lock().unwrap();
+        data.actions.push((id, body));
+        data.action_status
     }
     async fn config_get(State(mock): State<Mock>, headers: HeaderMap) -> Json<Value> {
         auth(&headers);
@@ -491,6 +504,7 @@ mod home_assistant {
             .route("/sessions/search", post(search))
             .route("/sessions/{id}", get(session))
             .route("/sessions/{id}/logs/custom", post(log))
+            .route("/sessions/{id}/action", post(action))
             .route("/config/{token}", get(config_get).put(config_put))
             .with_state(mock.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -624,8 +638,8 @@ mod home_assistant {
                     Json(json!({"config":{"homeAssistantSecretEncrypted":ciphertext},"role":role,"user":user,"extensionSlug":"bedtime","sessionId":id}))
                 }
             }).put(|Path(token): Path<String>, Json(body): Json<Value>| async move {
-                assert_eq!(body["config"]["punishmentDryRun"]["enabled"], true);
-                assert_eq!(body["config"]["punishmentDryRunSession"], "one");
+                assert_eq!(body["config"]["punishmentPolicy"]["enabled"], true);
+                assert_eq!(body["config"]["punishmentPolicySession"], "one");
                 match token.as_str() {
                     "wearer" => StatusCode::OK,
                     "wearer-denied" => StatusCode::FORBIDDEN,
@@ -655,7 +669,7 @@ mod home_assistant {
             serde_json::from_slice(&to_bytes(wearer.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(wearer["secret"], SECRET);
         assert_eq!(wearer["canManageSecret"], true);
-        assert_eq!(wearer["canManageDryRun"], true);
+        assert_eq!(wearer["canManagePunishments"], true);
         for (token, expected) in [
             ("wearer", StatusCode::NO_CONTENT),
             ("wearer-denied", StatusCode::UNAUTHORIZED),
@@ -664,7 +678,7 @@ mod home_assistant {
         ] {
             let response = post_json(&app, "/api/configuration/save", json!({
                 "configurationToken":token,"schedule":schedule(false),
-                "punishmentDryRun":{"enabled":true,"entities":["light.test"],"graceMinutes":0,"once":{"type":"addTime","minutes":5}}
+                "punishmentPolicy":{"enabled":true,"entities":["light.test"],"graceMinutes":0,"once":{"type":"addTime","minutes":5}}
             })).await;
             assert_eq!(response.status(), expected, "{token}");
         }
@@ -844,75 +858,265 @@ mod home_assistant {
         server.abort();
     }
 
+    struct ClaimDir(std::path::PathBuf);
+    impl ClaimDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "bedtime-test-{}-{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for ClaimDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[tokio::test]
-    async fn dry_run_requires_all_fresh_states_and_claim_survives_evaluator_restart() {
+    async fn live_policy_requires_fresh_known_states_and_storage_in_window() {
+        use crate::enforcement::Evaluator;
         use std::time::Instant;
         let (chaster, mock, server) = setup_chaster().await;
         let app = app(chaster.clone());
-        let directory = std::env::temp_dir().join(format!(
-            "bedtime-test-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        let policy = json!({"enabled":true,"entities":["light.a","light.b"],"graceMinutes":0,"once":{"type":"addTime","minutes":5},"repeat":{"intervalMinutes":10,"action":{"type":"addTime","minutes":2}}});
-        let response = post_json(&app, "/api/configuration/save", json!({"configurationToken":"token","schedule":schedule(true),"punishmentDryRun":policy})).await;
+        let directory = ClaimDir::new();
+        let policy = json!({"enabled":true,"entities":["light.a","light.b"],"graceMinutes":0,"once":{"type":"addTime","minutes":5}});
+        let response = post_json(&app, "/api/configuration/save", json!({"configurationToken":"token","schedule":schedule(true),"punishmentPolicy":policy})).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let mut evaluator = Evaluator::default();
         let epoch = Instant::now();
-        let mut evaluator = crate::dry_run::Evaluator::default();
+        for second in [None, Some("unavailable"), Some("off")] {
+            assert_eq!(
+                event(&app, "one", "light.a", "on", SECRET).await,
+                StatusCode::NO_CONTENT
+            );
+            if let Some(value) = second {
+                assert_eq!(
+                    event(&app, "one", "light.b", value, SECRET).await,
+                    StatusCode::NO_CONTENT
+                );
+                if value == "off" {
+                    chaster.light_states.lock().await.expire();
+                }
+            }
+            assert!(
+                evaluator
+                    .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                    .await
+                    .is_none()
+            );
+        }
         assert_eq!(
             event(&app, "one", "light.a", "on", SECRET).await,
             StatusCode::NO_CONTENT
         );
-        assert!(
-            evaluator
-                .evaluate(&chaster, "one", "one", epoch, &directory)
-                .await
-                .is_none()
-        );
-        assert_eq!(
-            event(&app, "one", "light.b", "unavailable", SECRET).await,
-            StatusCode::NO_CONTENT
-        );
-        assert!(
-            evaluator
-                .evaluate(&chaster, "one", "one", epoch, &directory)
-                .await
-                .is_none()
-        );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 1); // Only the legacy edge event.
         assert_eq!(
             event(&app, "one", "light.b", "off", SECRET).await,
             StatusCode::NO_CONTENT
         );
         assert!(
             evaluator
-                .evaluate(&chaster, "one", "one", epoch, &directory)
+                .evaluate(&chaster, "one", "one", epoch, &directory.0.join("absent"))
+                .await
+                .is_none()
+        );
+        let blocked = directory.0.join("live-v1_one.tmp");
+        std::fs::create_dir(&blocked).unwrap(); // Creating a durable claim must succeed before sending.
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                .await
+                .is_none()
+        );
+        std::fs::remove_dir(&blocked).unwrap();
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = schedule(false);
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                .await
+                .is_none()
+        );
+        assert!(mock.0.lock().unwrap().actions.is_empty());
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = schedule(true);
+        assert!(
+            evaluator
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
                 .await
                 .is_some()
         );
         assert_eq!(
-            mock.0.lock().unwrap().logs[1].1["description"],
-            "Once per night: would add 5 minute(s) of lock time. No lock action taken."
+            mock.0.lock().unwrap().actions[0].1,
+            json!({"action":{"name":"add_time","params":300}})
         );
-        let mut restarted = crate::dry_run::Evaluator::default();
-        assert!(
-            restarted
-                .evaluate(&chaster, "one", "one", epoch, &directory)
-                .await
-                .is_some()
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 1); // Only the existing light-edge event.
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_policy_is_inert_and_old_claim_does_not_block_explicit_live_policy() {
+        use crate::enforcement::Evaluator;
+        use std::time::Instant;
+        let (chaster, mock, server) = setup_chaster().await;
+        let app = app(chaster.clone());
+        let directory = ClaimDir::new();
+        let policy = json!({"enabled":true,"entities":["light.a"],"graceMinutes":0,"once":{"type":"freeze"}});
+        {
+            let mut data = mock.0.lock().unwrap();
+            let config = data.configs.get_mut("one").unwrap();
+            config["punishmentDryRunSession"] = json!("one");
+            config["punishmentDryRun"] = json!({"enabled":true,"entities":["light.a"],"graceMinutes":0,"once":{"type":"addTime","minutes":5}});
+            let night =
+                serde_json::from_value::<configuration::Schedule>(config["bedtime"].clone())
+                    .unwrap()
+                    .night(chrono::Utc::now())
+                    .unwrap()
+                    .unwrap();
+            std::fs::File::create(directory.0.join(format!("{night}_one"))).unwrap();
+        }
+        let response = post_json(
+            &app,
+            "/api/configuration/load",
+            json!({"configurationToken":"token"}),
+        )
+        .await;
+        let loaded: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(loaded["canManagePunishments"], true);
+        assert!(loaded["punishmentPolicy"].is_null());
+        assert!(loaded.get("punishmentDryRun").is_none());
+        assert_eq!(
+            event(&app, "one", "light.a", "on", SECRET).await,
+            StatusCode::NO_CONTENT
         );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 2);
-        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = schedule(false);
+        let epoch = Instant::now();
         assert!(
-            restarted
-                .evaluate(&chaster, "one", "one", epoch, &directory)
+            Evaluator::default()
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
                 .await
                 .is_none()
         );
-        assert_eq!(mock.0.lock().unwrap().logs.len(), 2);
-        std::fs::remove_dir_all(directory).unwrap();
+        assert!(mock.0.lock().unwrap().actions.is_empty());
+        let response = post_json(&app, "/api/configuration/save", json!({"configurationToken":"token","schedule":schedule(true),"punishmentPolicy":policy})).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        for _ in 0..2 {
+            assert!(
+                Evaluator::default()
+                    .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                    .await
+                    .is_some()
+            );
+        }
+        let data = mock.0.lock().unwrap();
+        assert_eq!(
+            data.actions,
+            vec![("one".into(), json!({"action":{"name":"freeze"}}))]
+        );
+        assert_eq!(data.logs.len(), 1);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_actions_are_never_retried_after_restart_or_policy_edit() {
+        use crate::enforcement::Evaluator;
+        use std::time::Instant;
+        for status in [StatusCode::BAD_REQUEST, StatusCode::GATEWAY_TIMEOUT] {
+            let (chaster, mock, server) = setup_chaster().await;
+            let app = app(chaster.clone());
+            let directory = ClaimDir::new();
+            let policy = json!({"enabled":true,"entities":["light.a"],"graceMinutes":0,"once":{"type":"hideTimer"}});
+            let response = post_json(&app, "/api/configuration/save", json!({"configurationToken":"token","schedule":schedule(true),"punishmentPolicy":policy})).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            mock.0.lock().unwrap().action_status = status;
+            assert_eq!(
+                event(&app, "one", "light.a", "on", SECRET).await,
+                StatusCode::NO_CONTENT
+            );
+            let epoch = Instant::now();
+            Evaluator::default()
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                .await
+                .unwrap();
+            mock.0.lock().unwrap().configs.get_mut("one").unwrap()["punishmentPolicy"]["once"] =
+                json!({"type":"freeze"});
+            Evaluator::default()
+                .evaluate(&chaster, "one", "one", epoch, &directory.0)
+                .await
+                .unwrap();
+            assert_eq!(
+                mock.0.lock().unwrap().actions,
+                vec![(
+                    "one".into(),
+                    json!({"action":{"name":"set_display_remaining_time","params":false}})
+                )]
+            );
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn repeat_claims_keep_spacing_and_nightly_budgets_on_disk() {
+        use crate::claims::{Cadence, claim, confirm};
+        use chrono::{TimeDelta, Utc};
+        let directory = ClaimDir::new();
+        let start = Utc::now();
+        let night = start.date_naive();
+        let next = night.succ_opt().unwrap();
+        let at = |minutes| start + TimeDelta::minutes(minutes);
+        let reserve = |lock, date, minutes, cadence, cost| {
+            claim(&directory.0, lock, date, &[(cadence, cost)], at(minutes)).unwrap()
+        };
+        let repeat = |interval_minutes| Cadence::Repeat { interval_minutes };
+        let first = reserve("one", night, 0, repeat(60), 30).unwrap();
+        confirm(&directory.0, "one", first, at(1)).unwrap();
+        // Every call reopens the ledger. Policy edits cannot shorten the old spacing,
+        // including changing the active bedtime date or changing the cadence to once.
+        for (date, cadence, minutes) in [
+            (night, repeat(15), 60),
+            (next, Cadence::Once, 60),
+            (night, repeat(90), 90),
+            (night, repeat(15), -1),
+        ] {
+            assert!(reserve("one", date, minutes, cadence, 30).is_none());
+        }
+        let second = reserve("one", night, 61, repeat(15), 30).unwrap();
+        confirm(&directory.0, "one", second, at(61)).unwrap();
+        assert!(reserve("one", night, 76, Cadence::Once, 1).is_none());
+        assert!(reserve("one", night, 76, repeat(15), 1).is_none());
+        let third = reserve("one", night, 76, repeat(15), 0).unwrap();
+        confirm(&directory.0, "one", third, at(76)).unwrap();
+        assert!(reserve("one", night, 91, repeat(15), 0).is_none());
+        let once = reserve("one", night, 91, Cadence::Once, 0).unwrap();
+        confirm(&directory.0, "one", once, at(91)).unwrap();
+        assert!(reserve("one", night, 106, Cadence::Once, 0).is_none());
+        assert!(reserve("one", next, 106, Cadence::Once, 30).is_some());
+        assert!(reserve("two", night, 0, repeat(15), 30).is_some());
+        // A failed or interrupted attempt (no confirmation) also blocks the other cadence.
+        assert!(reserve("two", night, 60, repeat(15), 30).is_none());
+        assert!(reserve("two", night, 60, Cadence::Once, 0).is_none());
+    }
+
+    #[test]
+    fn corrupt_live_claims_fail_closed() {
+        use crate::claims::{Cadence, claim};
+        let directory = ClaimDir::new();
+        let now = chrono::Utc::now();
+        std::fs::write(directory.0.join("live-v1_one.json"), b"[").unwrap();
+        assert!(
+            claim(
+                &directory.0,
+                "one",
+                now.date_naive(),
+                &[(Cadence::Once, 5)],
+                now
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

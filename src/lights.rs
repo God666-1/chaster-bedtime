@@ -35,11 +35,19 @@ pub(crate) struct LightStates(
 );
 
 impl LightStates {
+    #[cfg(test)]
+    pub(crate) fn expire(&mut self) {
+        let expired = Instant::now() - crate::enforcement::FRESHNESS;
+        for (_, seen, _, _) in self.0.values_mut() {
+            *seen = expired;
+        }
+    }
+
     pub(crate) fn sessions(&self, now: Instant) -> HashSet<(String, String)> {
         self.0
             .iter()
             .filter(|(_, (_, seen, _, _))| {
-                now.saturating_duration_since(*seen) < crate::dry_run::FRESHNESS
+                now.saturating_duration_since(*seen) < crate::enforcement::FRESHNESS
             })
             .map(|((lock, session, _), _)| (lock.clone(), session.clone()))
             .collect()
@@ -60,7 +68,7 @@ impl LightStates {
                 self.0.get(&(lock.into(), session.into(), entity.clone()))?;
             if matches!(state, Observed::Uncertain | Observed::Unknown)
                 || encrypted != credential
-                || now.saturating_duration_since(*seen) >= crate::dry_run::FRESHNESS
+                || now.saturating_duration_since(*seen) >= crate::enforcement::FRESHNESS
             {
                 return None;
             }
@@ -326,7 +334,7 @@ pub(crate) async fn event(
         .filter(|(state, seen, _, encrypted)| {
             *state == observed
                 && encrypted == credential
-                && now.duration_since(*seen) < crate::dry_run::FRESHNESS
+                && now.duration_since(*seen) < crate::enforcement::FRESHNESS
         })
         .map_or(now, |(_, _, since, _)| *since);
     states
