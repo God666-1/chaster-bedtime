@@ -3,8 +3,21 @@ Description=Chaster Bedtime extension
 
 [Service]
 EnvironmentFile=-%h/chaster-bedtime/.env
-ExecStart=%h/chaster-bedtime/chaster-bedtime
+# Bind to loopback even if the environment file specifies another address.
+ExecStart=/usr/bin/env BIND_ADDR=127.0.0.1:3000 %h/chaster-bedtime/chaster-bedtime
 Restart=on-failure
+RestartSec=3s
+
+# These controls work in a user service without a private mount namespace.
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+UMask=0077
+TasksMax=64
+MemoryMax=256M
+LimitNOFILE=1024
 
 [Install]
 WantedBy=default.target

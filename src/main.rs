@@ -2,9 +2,10 @@ use std::{env, net::SocketAddr, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
-    http::{StatusCode, header},
-    response::{Html, IntoResponse},
+    extract::{DefaultBodyLimit, State, rejection::JsonRejection},
+    http::{HeaderValue, StatusCode, header},
+    middleware,
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use reqwest::{Client, Url};
@@ -43,6 +44,7 @@ fn chaster_client() -> Result<Client, reqwest::Error> {
     // Never send credentials or the main token to a redirect target.
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
 }
@@ -53,9 +55,28 @@ fn app(chaster: Chaster) -> Router {
         .route("/app.js", get(app_script))
         .route("/style.css", get(stylesheet))
         .route("/healthz", get(|| async { "ok" }))
-        .route("/api/session", post(session))
+        .route(
+            "/api/session",
+            post(session).layer(middleware::map_response(no_store)),
+        )
         .layer(DefaultBodyLimit::max(4096))
+        .layer(middleware::map_response(no_sniff))
         .with_state(chaster)
+}
+
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn no_sniff(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
 }
 
 async fn main_page() -> ([(header::HeaderName, &'static str); 2], Html<&'static str>) {
@@ -107,8 +128,9 @@ enum Role {
 
 async fn session(
     State(chaster): State<Chaster>,
-    Json(request): Json<SessionRequest>,
+    request: Result<Json<SessionRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
+    let Json(request) = request.map_err(|error| error.status())?;
     let token = &request.main_token;
     if token.is_empty()
         || matches!(token.as_str(), "." | "..")
@@ -137,7 +159,7 @@ async fn session(
         StatusCode::OK => upstream
             .json::<SessionView>()
             .await
-            .map(|view| ([(header::CACHE_CONTROL, "no-store")], Json(view)))
+            .map(Json)
             .map_err(|_| StatusCode::BAD_GATEWAY),
         StatusCode::BAD_REQUEST
         | StatusCode::UNAUTHORIZED

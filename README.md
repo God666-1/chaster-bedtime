@@ -62,6 +62,8 @@ bedtime.example.com {
 }
 ```
 
-Don't add `X-Frame-Options: DENY` or `SAMEORIGIN` at the proxy; the app already sets a Content Security Policy that allows Chaster to embed it. Don't log request bodies on `/api/session`, since they contain short-lived Chaster credentials.
+Keep port 3000 private; the systemd service binds to loopback. Expose HTTPS through the proxy, and configure request timeouts and rate limiting there, particularly for `POST /api/session` (which makes an upstream request). Don't cache or log bodies for that route: they contain short-lived Chaster credentials. Don't add `X-Frame-Options: DENY` or `SAMEORIGIN`; the app sets a Content Security Policy that allows Chaster to embed it.
+
+Run the service under a dedicated, unprivileged Debian account. The user unit sets resource limits and restricts process privileges and socket families, but it does not isolate the account's filesystem. Keep `.env` at mode `0600` and don't reuse the account for unrelated services.
 
 In the Chaster Developer Portal, create a test extension called **Bedtime**, select **Unlimited** mode (there are no user actions), and set its **Main page URL** to `https://bedtime.example.com/` (use your actual hostname). Open it from an active test lock. The page should display the verified wearer or keyholder role. This last check requires your Chaster application and a real session token.

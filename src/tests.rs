@@ -45,6 +45,11 @@ async fn preview_works_without_credentials() {
     );
     let response = lookup(app, r#"{"mainToken":"test"}"#).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
 }
 
 #[tokio::test]
