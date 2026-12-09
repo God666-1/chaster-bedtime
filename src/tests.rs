@@ -211,6 +211,137 @@ async fn configuration_roundtrip_uses_wrapped_body_and_hides_context() {
     server.abort();
 }
 
+#[tokio::test]
+async fn override_modes_save_and_legacy_migration_roundtrip() {
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    let legacy = json!({"timezone":"UTC", "weekdays":["22:00",null,null,null,null,null,null],
+        "overrides":[{"date":"2026-01-05", "time":"23:00"}]});
+    let stored = Arc::new(Mutex::new(json!({"bedtime":legacy})));
+    let get_config = stored.clone();
+    let put_config = stored.clone();
+    let mock = Router::new().route(
+        "/config/{token}",
+        get(move || {
+            let get_config = get_config.clone();
+            async move {
+                Json(
+                    json!({"config":get_config.lock().unwrap().clone(), "user":"private",
+                    "sessionId":null, "role":"wearer", "extensionSlug":"bedtime"}),
+                )
+            }
+        })
+        .put(move |Json(body): Json<Value>| {
+            let put_config = put_config.clone();
+            async move {
+                *put_config.lock().unwrap() = body["config"].clone();
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://{}/config/",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let server = tokio::spawn(async { axum::serve(listener, mock).await.unwrap() });
+    let app = app(state(url, Some("developer-test-token".into())));
+    let request = |path: &str, body: Value| {
+        Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let load = || {
+        request(
+            "/api/configuration/load",
+            json!({"configurationToken":"abc"}),
+        )
+    };
+    let save = |schedule: Value| {
+        request(
+            "/api/configuration/save",
+            json!({"configurationToken":"abc", "schedule":schedule}),
+        )
+    };
+
+    let response = app.clone().oneshot(load()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let loaded: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(loaded["schedule"], legacy);
+    assert_eq!(
+        app.clone()
+            .oneshot(save(legacy.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let mut partial = legacy.clone();
+    partial["wakeups"] = json!(["07:00", null, null, null, null, null, null]);
+    assert_eq!(
+        app.clone()
+            .oneshot(save(partial.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut migrated = partial;
+    migrated["overrides"][0]["mode"] = json!("custom");
+    assert_eq!(
+        app.clone()
+            .oneshot(save(migrated.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(stored.lock().unwrap()["bedtime"], migrated);
+    let response = app.clone().oneshot(load()).await.unwrap();
+    let loaded: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(loaded["schedule"], migrated);
+
+    for entry in [
+        json!({"date":"2026-01-11", "mode":"custom", "time":"23:00"}),
+        json!({"date":"2026-01-11", "mode":"custom", "wakeup":"07:00"}),
+        json!({"date":"2026-01-05", "mode":"custom", "time":"07:00"}),
+        json!({"date":"2026-01-05", "mode":"disabled", "time":"23:00"}),
+        json!({"date":"2026-01-05", "mode":"disabled", "wakeup":"07:00"}),
+        json!({"date":"2026-01-05", "time":"23:00"}),
+        json!({"date":"2026-01-05", "wakeup":"07:00"}),
+    ] {
+        let mut invalid = migrated.clone();
+        invalid["overrides"] = json!([entry]);
+        assert_eq!(
+            app.clone().oneshot(save(invalid)).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut duplicate = migrated.clone();
+    duplicate["overrides"] =
+        json!([{"date":"2026-01-05", "mode":"custom"}, {"date":"2026-01-05", "mode":"disabled"}]);
+    assert_eq!(
+        app.clone().oneshot(save(duplicate)).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut bad_mode = migrated;
+    bad_mode["overrides"] = json!([{"date":"2026-01-05", "mode":"unknown"}]);
+    assert!(
+        app.oneshot(save(bad_mode))
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    server.abort();
+}
+
 // Partial fixtures cover fields used by the prototype. Endpoint shapes were checked against
 // https://api.chaster.app/api-json; they are not full OpenAPI schema validation.
 mod home_assistant {
