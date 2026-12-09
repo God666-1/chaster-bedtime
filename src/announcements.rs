@@ -185,8 +185,12 @@ async fn active_sessions(chaster: &Chaster, slug: &str, token: &str) -> Option<V
     let mut seen = HashSet::new();
     let mut sessions = Vec::new();
     for _ in 0..MAX_PAGES {
+        let mut body = json!({"extensionSlug": slug, "status": "locked", "limit": PAGE_SIZE});
+        if let Some(ref cursor) = cursor {
+            body["paginationLastId"] = json!(cursor);
+        }
         let page: Page = chaster.client.post(url.clone()).bearer_auth(token)
-            .json(&json!({"extensionSlug": slug, "status": "locked", "limit": PAGE_SIZE, "paginationLastId": cursor}))
+            .json(&body)
             .send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
         if page.results.len() > PAGE_SIZE {
             return None;
