@@ -2,7 +2,7 @@
 
 pkgs.pkgsStatic.rustPlatform.buildRustPackage {
   pname = "chaster-bedtime";
-  version = "0.3.2";
+  version = "0.4.0";
   src = pkgs.lib.fileset.toSource {
     root = ./.;
     fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./web ];
