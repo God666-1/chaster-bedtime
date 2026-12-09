@@ -146,11 +146,9 @@ impl Schedule {
             if let (Some(bed), Some(wake)) = (bed, wake) {
                 let bed = chrono::NaiveTime::parse_from_str(bed, "%H:%M").map_err(|_| ())?;
                 let wake = chrono::NaiveTime::parse_from_str(wake, "%H:%M").map_err(|_| ())?;
-                let end_day = if wake < bed {
-                    day.succ_opt().ok_or(())?
-                } else {
-                    day
-                };
+                // Wake-up belongs to the local day after this bedtime, regardless
+                // of the relative clock times.
+                let end_day = day.succ_opt().ok_or(())?;
                 let start = tz
                     .from_local_datetime(&day.and_time(bed))
                     .single()
@@ -167,9 +165,8 @@ impl Schedule {
                 intervals.push((start, end));
             }
         }
-        if intervals.len() == 2 && intervals[0].1 > intervals[1].0 {
-            return Err(());
-        }
+        // Evaluate both intervals before taking their union, so an ambiguous or
+        // nonexistent endpoint in either one still fails closed.
         Ok(intervals
             .iter()
             .any(|(start, end)| *start <= now && now < *end))
@@ -209,11 +206,9 @@ pub(crate) fn valid_secret(secret: &str) -> bool {
 }
 
 fn pair_valid(bed: Option<&str>, wake: Option<&str>) -> bool {
-    match (bed, wake) {
-        (None, None) => true,
-        (Some(bed), Some(wake)) => bed != wake,
-        _ => false,
-    }
+    // Equal clock times are valid: the next-day wake-up makes a 24-hour
+    // local interval, rather than an empty interval or a validation error.
+    bed.is_some() == wake.is_some()
 }
 
 fn valid_time(s: &str) -> bool {
@@ -593,6 +588,150 @@ mod tests {
     }
 
     #[test]
+    fn later_wakeup_is_on_the_next_day_even_when_today_is_disabled() {
+        let schedule: Schedule = serde_json::from_value(json!({
+            "timezone": "UTC",
+            "weekdays": ["20:00", "22:00", null, null, null, null, null],
+            "wakeups": ["23:00", "07:00", null, null, null, null, null],
+            "overrides": [{"date":"2026-01-06", "mode":"disabled"}]
+        }))
+        .unwrap();
+        assert!(schedule.complete());
+        for (instant, expected) in [
+            ("2026-01-05T19:59:59Z", false),
+            ("2026-01-05T20:00:00Z", true),
+            ("2026-01-05T23:00:00Z", true),
+            ("2026-01-06T12:00:00Z", true),
+            ("2026-01-06T22:00:00Z", true),
+            ("2026-01-06T22:59:59Z", true),
+            ("2026-01-06T23:00:00Z", false),
+            ("2026-01-07T00:00:00Z", false),
+        ] {
+            assert_eq!(schedule.nighttime(at(instant)), Ok(expected), "{instant}");
+        }
+    }
+
+    #[test]
+    fn overlapping_nights_use_the_union_of_independently_resolved_overrides() {
+        let schedule: Schedule = serde_json::from_value(json!({
+            "timezone": "UTC",
+            "weekdays": ["20:00", "20:00", null, null, null, null, null],
+            "wakeups": ["21:00", "21:00", null, null, null, null, null],
+            "overrides": [
+                {"date":"2026-01-05", "mode":"custom", "time":"19:00"},
+                {"date":"2026-01-06", "mode":"custom", "wakeup":"23:00"},
+                {"date":"2026-01-07", "mode":"disabled"}
+            ]
+        }))
+        .unwrap();
+        assert!(schedule.complete());
+        for (instant, expected) in [
+            ("2026-01-05T18:59:59Z", false),
+            ("2026-01-05T19:00:00Z", true),
+            ("2026-01-06T19:59:59Z", true),
+            ("2026-01-06T20:00:00Z", true),
+            ("2026-01-06T21:00:00Z", true),
+            ("2026-01-07T12:00:00Z", true),
+            ("2026-01-07T22:59:59Z", true),
+            ("2026-01-07T23:00:00Z", false),
+            ("2026-01-08T12:00:00Z", false),
+        ] {
+            assert_eq!(schedule.nighttime(at(instant)), Ok(expected), "{instant}");
+        }
+    }
+
+    #[test]
+    fn equal_clock_times_are_a_full_local_day_and_saveable() {
+        let schedule: Schedule = serde_json::from_value(json!({
+            "timezone": "UTC",
+            "weekdays": ["20:00", null, null, null, null, null, null],
+            "wakeups": ["20:00", null, null, null, null, null, null],
+            "overrides": []
+        }))
+        .unwrap();
+        assert!(schedule.complete());
+        for (instant, expected) in [
+            ("2026-01-05T19:59:59Z", false),
+            ("2026-01-05T20:00:00Z", true),
+            ("2026-01-06T12:00:00Z", true),
+            ("2026-01-06T19:59:59Z", true),
+            ("2026-01-06T20:00:00Z", false),
+        ] {
+            assert_eq!(schedule.nighttime(at(instant)), Ok(expected), "{instant}");
+        }
+    }
+
+    #[test]
+    fn next_day_endpoints_follow_dst_offset_changes() {
+        let schedule: Schedule = serde_json::from_value(json!({
+            "timezone": "Europe/Berlin",
+            "weekdays": [null, null, null, null, null, "03:30", null],
+            "wakeups": [null, null, null, null, null, "03:30", null],
+            "overrides": []
+        }))
+        .unwrap();
+        assert!(schedule.complete());
+        // Equal local times span 23 or 25 elapsed hours when the offset changes.
+        for (instant, expected) in [
+            ("2026-03-28T02:29:59Z", false),
+            ("2026-03-28T02:30:00Z", true),
+            ("2026-03-29T01:29:59Z", true),
+            ("2026-03-29T01:30:00Z", false),
+            ("2026-10-24T01:29:59Z", false),
+            ("2026-10-24T01:30:00Z", true),
+            ("2026-10-25T02:29:59Z", true),
+            ("2026-10-25T02:30:00Z", false),
+        ] {
+            assert_eq!(schedule.nighttime(at(instant)), Ok(expected), "{instant}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_missing_endpoints_fail_closed_even_if_another_night_covers_now() {
+        let bad_start: Schedule = serde_json::from_value(json!({
+            "timezone": "Europe/Berlin",
+            "weekdays": [null, null, null, null, null, "22:00", "02:30"],
+            "wakeups": [null, null, null, null, null, "07:00", "07:00"],
+            "overrides": []
+        }))
+        .unwrap();
+        let bad_end: Schedule = serde_json::from_value(json!({
+            "timezone": "Europe/Berlin",
+            "weekdays": [null, null, null, null, null, "22:00", "00:00"],
+            "wakeups": [null, null, null, null, null, "02:30", "07:00"],
+            "overrides": []
+        }))
+        .unwrap();
+        assert!(bad_start.complete());
+        assert!(bad_end.complete());
+        for instant in ["2026-03-29T00:30:00Z", "2026-10-25T00:30:00Z"] {
+            assert_eq!(bad_start.nighttime(at(instant)), Err(()), "{instant}");
+        }
+        for instant in ["2026-03-29T02:00:00Z", "2026-10-25T03:00:00Z"] {
+            assert_eq!(bad_end.nighttime(at(instant)), Err(()), "{instant}");
+        }
+    }
+
+    #[test]
+    fn previous_weekday_is_used_across_the_week_boundary() {
+        let schedule: Schedule = serde_json::from_value(json!({
+            "timezone": "UTC",
+            "weekdays": [null, null, null, null, null, null, "22:00"],
+            "wakeups": [null, null, null, null, null, null, "07:00"],
+            "overrides": []
+        }))
+        .unwrap();
+        for (instant, expected) in [
+            ("2026-01-11T21:59:59Z", false),
+            ("2026-01-11T22:00:00Z", true),
+            ("2026-01-12T06:59:59Z", true),
+            ("2026-01-12T07:00:00Z", false),
+        ] {
+            assert_eq!(schedule.nighttime(at(instant)), Ok(expected), "{instant}");
+        }
+    }
+
+    #[test]
     fn validation_checks_the_resolved_pair_and_legacy_migration() {
         for (entry, valid, complete) in [
             (
@@ -614,17 +753,17 @@ mod tests {
             (
                 json!({"date":"2026-01-05", "mode":"custom", "time":"07:00"}),
                 true,
-                false,
+                true,
             ),
             (
                 json!({"date":"2026-01-05", "mode":"custom", "wakeup":"22:00"}),
                 true,
-                false,
+                true,
             ),
             (
                 json!({"date":"2026-01-05", "mode":"custom", "time":"20:00", "wakeup":"20:00"}),
                 true,
-                false,
+                true,
             ),
             (
                 json!({"date":"2026-01-05", "mode":"disabled", "time":"22:00"}),

@@ -307,10 +307,23 @@ async fn override_modes_save_and_legacy_migration_roundtrip() {
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(loaded["schedule"], migrated);
 
+    // Equal bedtime and wake-up clocks represent a valid next-day interval.
+    let mut equal_times = migrated.clone();
+    equal_times["weekdays"][0] = json!("07:00");
+    equal_times["overrides"][0]["time"] = json!("07:00");
+    assert_eq!(
+        app.clone()
+            .oneshot(save(equal_times.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(stored.lock().unwrap()["bedtime"], equal_times);
+
     for entry in [
         json!({"date":"2026-01-11", "mode":"custom", "time":"23:00"}),
         json!({"date":"2026-01-11", "mode":"custom", "wakeup":"07:00"}),
-        json!({"date":"2026-01-05", "mode":"custom", "time":"07:00"}),
         json!({"date":"2026-01-05", "mode":"disabled", "time":"23:00"}),
         json!({"date":"2026-01-05", "mode":"disabled", "wakeup":"07:00"}),
         json!({"date":"2026-01-05", "time":"23:00"}),
@@ -357,11 +370,10 @@ mod home_assistant {
     fn schedule(night: bool) -> Value {
         let now = Utc::now();
         let start = now - Duration::hours(1);
-        let end = now + Duration::hours(1);
+        // Equal clock times form a full day, with now safely inside it.
+        let time = start.format("%H:%M").to_string();
         let overrides = if night {
-            vec![
-                json!({"date":start.format("%Y-%m-%d").to_string(), "time":start.format("%H:%M").to_string(), "wakeup":end.format("%H:%M").to_string()}),
-            ]
+            vec![json!({"date":start.format("%Y-%m-%d").to_string(), "time":time, "wakeup":time})]
         } else {
             vec![]
         };
