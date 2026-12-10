@@ -1745,12 +1745,32 @@ mod home_assistant {
         let grace = Duration::from_secs(5 * 60);
         let now_mono = Instant::now();
 
-        // Span mostly before wake-up (06:50..07:04 = 4m inside window) does not count.
+        // Span mostly before wake-up (06:50..07:03 = 3m inside window) does not count alone.
         states.push_span(
             "one",
             "one",
             fp,
             start - TimeDelta::minutes(10),
+            start + TimeDelta::minutes(3),
+        );
+        assert!(!states.satisfied_in_window(
+            "one",
+            "one",
+            &[],
+            fp,
+            start,
+            end,
+            grace,
+            end,
+            now_mono
+        ));
+
+        // Overlapping earlier span only adds non-overlapping time (still 4m total < 5m).
+        states.push_span(
+            "one",
+            "one",
+            fp,
+            start + TimeDelta::minutes(1),
             start + TimeDelta::minutes(4),
         );
         assert!(!states.satisfied_in_window(
@@ -1765,33 +1785,13 @@ mod home_assistant {
             now_mono
         ));
 
-        // Span 07:10..07:14 (4m < 5m) does not count.
-        states.push_span(
-            "one",
-            "one",
-            fp,
-            start + TimeDelta::minutes(10),
-            start + TimeDelta::minutes(14),
-        );
-        assert!(!states.satisfied_in_window(
-            "one",
-            "one",
-            &[],
-            fp,
-            start,
-            end,
-            grace,
-            end,
-            now_mono
-        ));
-
-        // Span 07:20..07:25 (5m inside window) satisfies wake-up.
+        // Separate 1-minute span (07:20..07:21) brings cumulative time in window to 5m -> satisfied.
         states.push_span(
             "one",
             "one",
             fp,
             start + TimeDelta::minutes(20),
-            start + TimeDelta::minutes(25),
+            start + TimeDelta::minutes(21),
         );
         assert!(states.satisfied_in_window(
             "one",

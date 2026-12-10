@@ -159,24 +159,23 @@ impl LightStates {
         now_utc: DateTime<Utc>,
         now_mono: Instant,
     ) -> bool {
-        let required_delta = TimeDelta::from_std(required).unwrap_or(TimeDelta::MAX);
-        let satisfies = |start: DateTime<Utc>, end: DateTime<Utc>| {
-            let overlap_start = start.max(window_start);
-            let overlap_end = end.min(window_end);
-            if required.is_zero() {
-                overlap_end > overlap_start
-            } else {
-                overlap_end - overlap_start >= required_delta
+        let mut intervals: Vec<WallSpan> = Vec::new();
+        let mut push_clamped = |start: DateTime<Utc>, end: DateTime<Utc>| {
+            let s = start.max(window_start);
+            let e = end.min(window_end);
+            if e > s {
+                intervals.push((s, e));
             }
         };
         if let Some(spans) = self
             .completed_spans
             .get(&(lock.into(), session.into(), credential))
-            && spans.iter().any(|&(start, end)| satisfies(start, end))
         {
-            return true;
+            for &(start, end) in spans {
+                push_clamped(start, end);
+            }
         }
-        let active_start = self
+        if let Some(active_start) = self
             .observations
             .iter()
             .filter(|((l, s, entity), (state, seen, _, _, encrypted))| {
@@ -188,8 +187,31 @@ impl LightStates {
                     && (entities.is_empty() || entities.contains(entity))
             })
             .map(|(_, (_, _, _, wall_since, _))| *wall_since)
-            .min();
-        active_start.is_some_and(|start| satisfies(start, now_utc))
+            .min()
+        {
+            push_clamped(active_start, now_utc);
+        }
+        if intervals.is_empty() {
+            return false;
+        }
+        intervals.sort_unstable_by_key(|&(start, _)| start);
+        let mut total = TimeDelta::zero();
+        let mut current = intervals[0];
+        for (start, end) in intervals.into_iter().skip(1) {
+            if start <= current.1 {
+                current.1 = current.1.max(end);
+            } else {
+                total += current.1 - current.0;
+                current = (start, end);
+            }
+        }
+        total += current.1 - current.0;
+        let required_delta = TimeDelta::from_std(required).unwrap_or(TimeDelta::MAX);
+        if required.is_zero() {
+            total > TimeDelta::zero()
+        } else {
+            total >= required_delta
+        }
     }
 
     fn earliest_wall_on(
