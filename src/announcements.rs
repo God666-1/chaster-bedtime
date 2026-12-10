@@ -165,20 +165,24 @@ struct Page {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Candidate {
-    session_id: String,
+pub(crate) struct Candidate {
+    pub(crate) session_id: String,
     pagination_id: String,
-    lock: SearchLock,
+    pub(crate) lock: SearchLock,
 }
 
 #[derive(Deserialize)]
-struct SearchLock {
+pub(crate) struct SearchLock {
     #[serde(rename = "_id")]
-    id: String,
+    pub(crate) id: String,
 }
 
 // https://docs.chaster.app/api/extensions-api/sessions#list-running-sessions
-async fn active_sessions(chaster: &Chaster, slug: &str, token: &str) -> Option<Vec<Candidate>> {
+pub(crate) async fn active_sessions(
+    chaster: &Chaster,
+    slug: &str,
+    token: &str,
+) -> Option<Vec<Candidate>> {
     let url = session_url(chaster, "search", &[]).ok()?;
     let mut cursor = None;
     let mut cursors = HashSet::new();

@@ -105,7 +105,7 @@ function finishSave(event, text) {
 }
 const punishmentSection = document.querySelector('#punishments');
 const punishmentField = name => document.querySelector(`#punishment-${name}`);
-const cadences = ['once', 'repeat'];
+const cadences = ['once', 'repeat', 'wakeup'];
 let savedPunishmentPolicy;
 const limits = { actions: 3, logs: 5 };
 const actionNames = { addTime: 'Add lock time', freeze: 'Freeze lock', hideTimer: 'Hide timer', customLogs: 'Custom history logs' };
@@ -240,7 +240,11 @@ function createActionEditor(cadence) {
     label.append(select);
     const amount = document.createElement('label');
     amount.className = 'field';
-    amount.textContent = cadence === 'once' ? 'Time to add per night (minutes)' : 'Time to add per repeat (minutes)';
+    amount.textContent = cadence === 'once'
+      ? 'Time to add per night (minutes)'
+      : cadence === 'repeat'
+        ? 'Time to add per repeat (minutes)'
+        : 'Time to add for missed wake-up (minutes)';
     const minutes = document.createElement('input');
     minutes.type = 'number';
     minutes.min = '1';
@@ -310,6 +314,7 @@ function updatePunishmentFields() {
     punishmentField(`${cadence}-settings`).hidden = !active;
     actionEditors[cadence].setActive(active);
     if (cadence === 'repeat') punishmentField('interval').disabled = !active;
+    if (cadence === 'wakeup') punishmentField('wakeup-window').disabled = !active;
   }
 }
 punishmentField('enabled').addEventListener('change', updatePunishmentFields);
@@ -332,6 +337,8 @@ function loadPunishments(allowed, policy) {
     loadAction('once', policy.once);
     loadAction('repeat', policy.repeat?.action);
     if (policy.repeat) punishmentField('interval').value = policy.repeat.intervalMinutes;
+    loadAction('wakeup', policy.wakeup?.action);
+    if (policy.wakeup) punishmentField('wakeup-window').value = policy.wakeup.windowMinutes;
   }
   updatePunishmentFields();
 }
@@ -339,11 +346,12 @@ function readPunishments() {
   if (punishmentSection.hidden) return undefined;
   if (!punishmentField('enabled').checked) {
     // Allow turning actions off even if the visible settings were edited to invalid values.
-    const { graceMinutes = Number(punishmentField('grace').defaultValue), maxAddedMinutesPerNight = null, once = null, repeat = null } = savedPunishmentPolicy ?? {};
+    const { graceMinutes = Number(punishmentField('grace').defaultValue), maxAddedMinutesPerNight = null, once = null, repeat = null, wakeup = null } = savedPunishmentPolicy ?? {};
     return {
       enabled: false, entities: [], graceMinutes,
       ...(maxAddedMinutesPerNight !== null ? { maxAddedMinutesPerNight } : {}),
       once, repeat,
+      ...(wakeup !== null ? { wakeup } : {}),
     };
   }
   const readAction = cadence => actionEditors[cadence].read();
@@ -355,6 +363,7 @@ function readPunishments() {
     ...(maxNightRaw !== '' ? { maxAddedMinutesPerNight: Number(maxNightRaw) } : {}),
     once: punishmentField('once').checked ? readAction('once') : null,
     repeat: punishmentField('repeat').checked ? { intervalMinutes: Number(punishmentField('interval').value), action: readAction('repeat') } : null,
+    ...(punishmentField('wakeup').checked ? { wakeup: { windowMinutes: Number(punishmentField('wakeup-window').value), action: readAction('wakeup') } } : {}),
   };
 }
 async function saveSchedule(schedule, secret, punishmentPolicy) {
@@ -459,9 +468,14 @@ window.addEventListener('message', async e => {
       }),
     };
     const punishmentPolicy = readPunishments();
-    if (punishmentPolicy?.enabled && !punishmentPolicy.once && !punishmentPolicy.repeat) {
-      finishSave('save_failed', 'Select at least one punishment cadence: once per night or repeat.');
+    if (punishmentPolicy?.enabled && !punishmentPolicy.once && !punishmentPolicy.repeat && !punishmentPolicy.wakeup) {
+      finishSave('save_failed', 'Select at least one punishment rule: once per night, repeat, or wake-up check.');
       punishmentField('once').focus();
+      return;
+    }
+    if (punishmentPolicy?.enabled && punishmentPolicy.wakeup && punishmentPolicy.wakeup.windowMinutes <= punishmentPolicy.graceMinutes) {
+      finishSave('save_failed', 'Wake-up window must be greater than the grace period.');
+      punishmentField('wakeup-window').focus();
       return;
     }
     const response = await saveSchedule(schedule, document.querySelector('#secret').value, punishmentPolicy);

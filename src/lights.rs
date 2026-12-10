@@ -8,6 +8,7 @@ use axum::{
     extract::{State, rejection::JsonRejection},
     http::StatusCode,
 };
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -19,6 +20,7 @@ use crate::{
 
 const MAX_PAGES: usize = 10;
 const MAX_STATES: usize = 4096;
+const MAX_SPANS_PER_SESSION: usize = 32;
 const STATE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -29,25 +31,47 @@ enum Observed {
 }
 
 type LightKey = (String, String, String);
-// Observed state, last observation, last state change, and secret fingerprint.
-type LightObservation = (Observed, Instant, Instant, [u8; 32]);
+// Observed state, last observation, last state change, wall-clock change, and secret fingerprint.
+type LightObservation = (Observed, Instant, Instant, DateTime<Utc>, [u8; 32]);
+
+type SessionSecretKey = (String, String, [u8; 32]);
+type WallSpan = (DateTime<Utc>, DateTime<Utc>);
 
 #[derive(Default)]
-pub(crate) struct LightStates(HashMap<LightKey, LightObservation>);
+pub(crate) struct LightStates {
+    observations: HashMap<LightKey, LightObservation>,
+    // Completed continuous "at least one light on" spans for wake-up window evaluation.
+    completed_spans: HashMap<SessionSecretKey, Vec<WallSpan>>,
+}
 
 impl LightStates {
     #[cfg(test)]
     pub(crate) fn expire(&mut self) {
         let expired = Instant::now() - STATE_TTL;
-        for (_, seen, _, _) in self.0.values_mut() {
+        for (_, seen, _, _, _) in self.observations.values_mut() {
             *seen = expired;
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_span(
+        &mut self,
+        lock: &str,
+        session: &str,
+        credential: [u8; 32],
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) {
+        self.completed_spans
+            .entry((lock.into(), session.into(), credential))
+            .or_default()
+            .push((start, end));
+    }
+
     pub(crate) fn sessions(&self, now: Instant) -> HashSet<(String, String)> {
-        self.0
+        self.observations
             .iter()
-            .filter(|(_, (state, seen, _, _))| {
+            .filter(|(_, (state, seen, _, _, _))| {
                 *state == Observed::On && now.saturating_duration_since(*seen) < STATE_TTL
             })
             .map(|((lock, session, _), _)| (lock.clone(), session.clone()))
@@ -66,7 +90,9 @@ impl LightStates {
             let mut on = false;
             let mut earliest_on = None;
             let mut latest_off = None;
-            for ((entry_lock, entry_session, _), (state, seen, since, encrypted)) in &self.0 {
+            for ((entry_lock, entry_session, _), (state, seen, since, _, encrypted)) in
+                &self.observations
+            {
                 if entry_lock != lock
                     || entry_session != session
                     || *encrypted != credential
@@ -97,8 +123,9 @@ impl LightStates {
         let mut earliest_on = None;
         let mut latest_off = None;
         for entity in entities {
-            let (state, seen, since, encrypted) =
-                self.0.get(&(lock.into(), session.into(), entity.clone()))?;
+            let (state, seen, since, _, encrypted) =
+                self.observations
+                    .get(&(lock.into(), session.into(), entity.clone()))?;
             if *state == Observed::Unknown
                 || *encrypted != credential
                 || now.saturating_duration_since(*seen) >= STATE_TTL
@@ -117,6 +144,72 @@ impl LightStates {
         } else {
             latest_off.map(|since| (false, since))
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn satisfied_in_window(
+        &self,
+        lock: &str,
+        session: &str,
+        entities: &[String],
+        credential: [u8; 32],
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+        required: Duration,
+        now_utc: DateTime<Utc>,
+        now_mono: Instant,
+    ) -> bool {
+        let required_delta = TimeDelta::from_std(required).unwrap_or(TimeDelta::MAX);
+        let satisfies = |start: DateTime<Utc>, end: DateTime<Utc>| {
+            let overlap_start = start.max(window_start);
+            let overlap_end = end.min(window_end);
+            if required.is_zero() {
+                overlap_end > overlap_start
+            } else {
+                overlap_end - overlap_start >= required_delta
+            }
+        };
+        if let Some(spans) = self
+            .completed_spans
+            .get(&(lock.into(), session.into(), credential))
+            && spans.iter().any(|&(start, end)| satisfies(start, end))
+        {
+            return true;
+        }
+        let active_start = self
+            .observations
+            .iter()
+            .filter(|((l, s, entity), (state, seen, _, _, encrypted))| {
+                l == lock
+                    && s == session
+                    && *encrypted == credential
+                    && *state == Observed::On
+                    && now_mono.saturating_duration_since(*seen) < STATE_TTL
+                    && (entities.is_empty() || entities.contains(entity))
+            })
+            .map(|(_, (_, _, _, wall_since, _))| *wall_since)
+            .min();
+        active_start.is_some_and(|start| satisfies(start, now_utc))
+    }
+
+    fn earliest_wall_on(
+        &self,
+        lock: &str,
+        session: &str,
+        credential: [u8; 32],
+        now: Instant,
+    ) -> Option<DateTime<Utc>> {
+        self.observations
+            .iter()
+            .filter(|((l, s, _), (state, seen, _, _, encrypted))| {
+                l == lock
+                    && s == session
+                    && *encrypted == credential
+                    && *state == Observed::On
+                    && now.saturating_duration_since(*seen) < STATE_TTL
+            })
+            .map(|(_, (_, _, _, wall_since, _))| *wall_since)
+            .min()
     }
 }
 
@@ -343,20 +436,26 @@ pub(crate) async fn event(
     let _session = authenticated_session(&chaster, &id, slug, developer, &event).await?;
     let session = &_session;
     let now = Instant::now();
+    let now_utc = Utc::now();
     let credential = crate::crypto::plain_fingerprint(&event.secret);
     states
-        .0
-        .retain(|_, (_, touched, _, _)| now.duration_since(*touched) < STATE_TTL);
-    let key = (event.lock_id, id.clone(), event.entity_id);
-    if !states.0.contains_key(&key) && states.0.len() >= MAX_STATES {
+        .observations
+        .retain(|_, (_, touched, _, _, _)| now.duration_since(*touched) < STATE_TTL);
+    let span_cutoff = now_utc - TimeDelta::seconds(STATE_TTL.as_secs() as i64);
+    states.completed_spans.retain(|_, spans| {
+        spans.retain(|(_, end)| *end > span_cutoff);
+        !spans.is_empty()
+    });
+    let key = (event.lock_id.clone(), id.clone(), event.entity_id.clone());
+    if !states.observations.contains_key(&key) && states.observations.len() >= MAX_STATES {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let on = event.new_state == LightState::On;
     if on
         && !states
-            .0
+            .observations
             .get(&key)
-            .is_some_and(|(state, _, _, _)| *state == Observed::On)
+            .is_some_and(|(state, _, _, _, _)| *state == Observed::On)
     {
         let schedule: Schedule = serde_json::from_value(
             session.pointer("/config/bedtime").cloned().ok_or_else(|| {
@@ -392,15 +491,43 @@ pub(crate) async fn event(
         Observed::Off => "off",
         Observed::Unknown => "unknown",
     };
-    let prior = states.0.get(&key).map(|(state, _, _, _)| *state);
-    let since = states
-        .0
+    let prior_on_start = states.earliest_wall_on(&event.lock_id, &id, credential, now);
+    let prior = states
+        .observations
         .get(&key)
-        .filter(|(state, seen, _, encrypted)| {
+        .map(|(state, _, _, _, _)| *state);
+    let (since, wall_since) = states
+        .observations
+        .get(&key)
+        .filter(|(state, seen, _, _, encrypted)| {
             *state == observed && *encrypted == credential && now.duration_since(*seen) < STATE_TTL
         })
-        .map_or(now, |(_, _, since, _)| *since);
-    states.0.insert(key, (observed, now, since, credential));
+        .map_or((now, now_utc), |(_, _, since, wall_since, _)| {
+            (*since, *wall_since)
+        });
+    states
+        .observations
+        .insert(key, (observed, now, since, wall_since, credential));
+    if let Some(span_start) = prior_on_start
+        && states
+            .earliest_wall_on(&event.lock_id, &id, credential, now)
+            .is_none()
+        && (states.completed_spans.len() < MAX_STATES
+            || states.completed_spans.contains_key(&(
+                event.lock_id.clone(),
+                id.clone(),
+                credential,
+            )))
+    {
+        let spans = states
+            .completed_spans
+            .entry((event.lock_id, id, credential))
+            .or_default();
+        if spans.len() >= MAX_SPANS_PER_SESSION {
+            spans.remove(0);
+        }
+        spans.push((span_start, now_utc));
+    }
     if crate::logging::debug_enabled() {
         eprintln!(
             "lights: recorded state={state_label} changed={}",

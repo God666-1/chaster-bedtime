@@ -59,6 +59,16 @@
                 <p id="punishment-interval-help" class="field-help">The first repeat follows grace plus one interval.</p>
               </div>
             </fieldset>
+            <fieldset class="cadence">
+              <legend>Wake-up check</legend>
+              <label class="check-field"><input type="checkbox" id="punishment-wakeup"> Require light during wake-up window</label>
+              <div id="punishment-wakeup-settings" class="cadence-settings" hidden>
+                <label class="field">Wake-up window (minutes)
+                  <input id="punishment-wakeup-window" type="number" min="1" max="1440" value="30" required disabled aria-describedby="punishment-wakeup-help">
+                </label>
+                <p id="punishment-wakeup-help" class="field-help">Must be greater than the grace period. At least one light must stay on for the grace period within this window after wake-up.</p>
+              </div>
+            </fieldset>
           </div>
         </fieldset>
       </fieldset>

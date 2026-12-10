@@ -1702,4 +1702,251 @@ mod home_assistant {
         );
         server.abort();
     }
+
+    #[test]
+    fn wakeup_policy_validation_and_legacy_defaults() {
+        use crate::enforcement::Policy;
+        // Existing live locks lack `wakeup` and continue to parse with wake-up checking off.
+        let legacy: Policy = serde_json::from_value(json!({
+            "enabled": true, "entities": [], "graceMinutes": 5,
+            "once": {"type": "freeze"}, "repeat": null
+        }))
+        .unwrap();
+        assert!(legacy.valid());
+
+        // Wake-up-only policy is valid when window_minutes > grace_minutes.
+        let wakeup_only: Policy = serde_json::from_value(json!({
+            "enabled": true, "entities": [], "graceMinutes": 5,
+            "once": null, "repeat": null,
+            "wakeup": {"windowMinutes": 6, "action": {"type": "addTime", "minutes": 15}}
+        }))
+        .unwrap();
+        assert!(wakeup_only.valid());
+
+        for bad_window in [0, 5, 1441] {
+            let invalid: Policy = serde_json::from_value(json!({
+                "enabled": true, "entities": [], "graceMinutes": 5,
+                "once": null, "repeat": null,
+                "wakeup": {"windowMinutes": bad_window, "action": {"type": "freeze"}}
+            }))
+            .unwrap();
+            assert!(!invalid.valid(), "accepted window={bad_window}");
+        }
+    }
+
+    #[test]
+    fn wakeup_window_satisfaction_requires_grace_inside_window() {
+        use chrono::{TimeDelta, TimeZone, Utc};
+        use std::time::{Duration, Instant};
+        let mut states = lights::LightStates::default();
+        let fp = crypto::plain_fingerprint(SECRET);
+        let start = Utc.with_ymd_and_hms(2026, 12, 10, 7, 0, 0).unwrap();
+        let end = start + TimeDelta::minutes(30);
+        let grace = Duration::from_secs(5 * 60);
+        let now_mono = Instant::now();
+
+        // Span mostly before wake-up (06:50..07:04 = 4m inside window) does not count.
+        states.push_span(
+            "one",
+            "one",
+            fp,
+            start - TimeDelta::minutes(10),
+            start + TimeDelta::minutes(4),
+        );
+        assert!(!states.satisfied_in_window(
+            "one",
+            "one",
+            &[],
+            fp,
+            start,
+            end,
+            grace,
+            end,
+            now_mono
+        ));
+
+        // Span 07:10..07:14 (4m < 5m) does not count.
+        states.push_span(
+            "one",
+            "one",
+            fp,
+            start + TimeDelta::minutes(10),
+            start + TimeDelta::minutes(14),
+        );
+        assert!(!states.satisfied_in_window(
+            "one",
+            "one",
+            &[],
+            fp,
+            start,
+            end,
+            grace,
+            end,
+            now_mono
+        ));
+
+        // Span 07:20..07:25 (5m inside window) satisfies wake-up.
+        states.push_span(
+            "one",
+            "one",
+            fp,
+            start + TimeDelta::minutes(20),
+            start + TimeDelta::minutes(25),
+        );
+        assert!(states.satisfied_in_window(
+            "one",
+            "one",
+            &[],
+            fp,
+            start,
+            end,
+            grace,
+            end,
+            now_mono
+        ));
+    }
+
+    #[tokio::test]
+    async fn missed_and_satisfied_wakeup_windows_execute_once_without_false_positives() {
+        use crate::enforcement::Evaluator;
+        use chrono::{TimeDelta, TimeZone, Utc};
+        use std::time::Instant;
+        let (chaster, mock, server) = setup_chaster().await;
+        let app = app(chaster.clone());
+        let directory = ClaimDir::new();
+        let fixed_schedule = json!({
+            "timezone": "UTC",
+            "weekdays": vec!["22:00"; 7],
+            "wakeups": vec!["07:00"; 7],
+            "overrides": []
+        });
+        let policy = json!({
+            "enabled": true,
+            "entities": [],
+            "graceMinutes": 5,
+            "maxAddedMinutesPerNight": 20,
+            "once": null,
+            "repeat": null,
+            "wakeup": {"windowMinutes": 30, "action": {"type": "addTime", "minutes": 15}}
+        });
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/configuration/save",
+                json!({"configurationToken":"token","schedule":fixed_schedule,"punishmentPolicy":policy})
+            )
+            .await
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+
+        let wake = Utc.with_ymd_and_hms(2026, 12, 11, 7, 0, 0).unwrap();
+        let window_end = wake + TimeDelta::minutes(30);
+        let epoch = Instant::now();
+
+        // Mid-window restart (first observed after wake) does not falsely punish when window closes.
+        let mut late_watcher = Evaluator::default();
+        late_watcher
+            .evaluate_at(
+                &chaster,
+                "one",
+                "one",
+                epoch,
+                &directory.0,
+                wake + TimeDelta::minutes(5),
+            )
+            .await;
+        late_watcher
+            .evaluate_at(&chaster, "one", "one", epoch, &directory.0, window_end)
+            .await;
+        assert!(mock.0.lock().unwrap().logs.is_empty());
+        assert!(mock.0.lock().unwrap().actions.is_empty());
+
+        // Watcher running before wake triggers missed log + one-time punishment when window closes.
+        let mut evaluator = Evaluator::default();
+        evaluator
+            .evaluate_at(
+                &chaster,
+                "one",
+                "one",
+                epoch,
+                &directory.0,
+                wake - TimeDelta::minutes(5),
+            )
+            .await;
+        evaluator
+            .evaluate_at(&chaster, "one", "one", epoch, &directory.0, window_end)
+            .await;
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
+        assert_eq!(mock.0.lock().unwrap().logs[0].1["title"], "wakeup missed");
+        assert_eq!(
+            mock.0.lock().unwrap().actions,
+            vec![(
+                "one".into(),
+                json!({"action":{"name":"add_time","params":900}})
+            )]
+        );
+
+        // Subsequent ticks and fresh evaluator restarts never duplicate missed wake-up for that night.
+        evaluator
+            .evaluate_at(
+                &chaster,
+                "one",
+                "one",
+                epoch,
+                &directory.0,
+                window_end + TimeDelta::minutes(1),
+            )
+            .await;
+        let mut restarted = Evaluator::default();
+        restarted
+            .evaluate_at(
+                &chaster,
+                "one",
+                "one",
+                epoch,
+                &directory.0,
+                wake - TimeDelta::minutes(1),
+            )
+            .await;
+        restarted
+            .evaluate_at(
+                &chaster,
+                "one",
+                "one",
+                epoch,
+                &directory.0,
+                window_end + TimeDelta::minutes(2),
+            )
+            .await;
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
+        assert_eq!(mock.0.lock().unwrap().actions.len(), 1);
+
+        // Next night: light stays on for 5 minutes inside wake-up window -> satisfied, no punishment.
+        let next_wake = wake + TimeDelta::days(1);
+        let next_end = next_wake + TimeDelta::minutes(30);
+        restarted
+            .evaluate_at(
+                &chaster,
+                "one",
+                "one",
+                epoch,
+                &directory.0,
+                next_wake - TimeDelta::minutes(5),
+            )
+            .await;
+        chaster.light_states.lock().await.push_span(
+            "one",
+            "one",
+            crypto::plain_fingerprint(SECRET),
+            next_wake + TimeDelta::minutes(5),
+            next_wake + TimeDelta::minutes(10),
+        );
+        restarted
+            .evaluate_at(&chaster, "one", "one", epoch, &directory.0, next_end)
+            .await;
+        assert_eq!(mock.0.lock().unwrap().logs.len(), 1);
+        assert_eq!(mock.0.lock().unwrap().actions.len(), 1);
+        server.abort();
+    }
 }

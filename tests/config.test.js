@@ -32,8 +32,8 @@ function setup({ schedule = null, secret = null, canManageSecret = false, canMan
     'status', 'schedule', 'weekdays', 'overrides', 'add', 'timezone',
     'secret-section', 'secret-unavailable', 'secret', 'generate-secret',
     'punishments', 'punishment-enabled', 'punishment-settings',
-    'punishment-grace', 'punishment-max-night-minutes', 'punishment-interval',
-    ...['once', 'repeat'].flatMap(cadence => ['', '-settings'].map(suffix => `punishment-${cadence}${suffix}`)),
+    'punishment-grace', 'punishment-max-night-minutes', 'punishment-interval', 'punishment-wakeup-window',
+    ...['once', 'repeat', 'wakeup'].flatMap(cadence => ['', '-settings'].map(suffix => `punishment-${cadence}${suffix}`)),
   ]) {
     const tag = html.match(new RegExp(`<([\\w-]+)\\b[^>]*\\bid="${id}"[^>]*>`));
     assert.ok(tag, `Missing #${id} in config.html`);
@@ -77,7 +77,7 @@ const events = env => env.messages.map(item => item.message.event);
 const weeklyInput = (env, day, label) => env.elements.weekdays.children[day].children.find(child => child.textContent === label).children[0];
 const actionControls = (env, cadence) => env.elements[`punishment-${cadence}-settings`].children.slice(-3);
 const punishmentInput = (env, name) => {
-  const match = /^(once|repeat)-(action|amount|minutes)$/.exec(name);
+  const match = /^(once|repeat|wakeup)-(action|amount|minutes)$/.exec(name);
   if (!match) return env.elements[`punishment-${name}`];
   const [, rows] = actionControls(env, match[1]);
   return rows.children[0].actionFields[match[2] === 'action' ? 'select' : match[2]];
@@ -194,7 +194,7 @@ test('explicitly enabling real actions requires at least one cadence and removes
   assert.equal(punishmentInput(env, 'settings').hidden, false);
   await env.send();
   assert.equal(env.calls.length, 1);
-  assert.match(env.elements.status.textContent, /at least one punishment cadence/);
+  assert.match(env.elements.status.textContent, /at least one punishment rule/);
   assert.equal(punishmentInput(env, 'once').focused, true);
   changePunishment(env, 'once', 'checked', true);
   assert.equal(punishmentInput(env, 'once-minutes').disabled, false);
@@ -689,6 +689,37 @@ test('custom log validation rejects unsafe placeholders, controls and overlong U
   description.value = 'valid';
   await env.send();
   assert.equal(env.calls.length, 2);
+});
+
+test('wake-up check enforces window greater than grace and round-trips independently', async () => {
+  const env = setup({ canManagePunishments: true });
+  await tick();
+  changePunishment(env, 'enabled', 'checked', true);
+  changePunishment(env, 'wakeup', 'checked', true);
+  assert.equal(punishmentInput(env, 'wakeup-settings').hidden, false);
+  assert.equal(punishmentInput(env, 'wakeup-window').disabled, false);
+  punishmentInput(env, 'grace').value = '10';
+  punishmentInput(env, 'wakeup-window').value = '10';
+  await env.send();
+  assert.equal(env.calls.length, 1);
+  assert.match(env.elements.status.textContent, /greater than the grace period/);
+  assert.equal(punishmentInput(env, 'wakeup-window').focused, true);
+
+  punishmentInput(env, 'wakeup-window').value = '30';
+  changePunishment(env, 'wakeup-action', 'value', 'freeze');
+  await env.send();
+  assert.equal(env.calls.length, 2);
+  const saved = JSON.parse(env.calls[1].options.body).punishmentPolicy;
+  assert.deepEqual(saved, {
+    enabled: true, entities: [], graceMinutes: 10, once: null, repeat: null,
+    wakeup: { windowMinutes: 30, action: { type: 'freeze' } },
+  });
+
+  const reopened = setup({ canManagePunishments: true, punishmentPolicy: saved });
+  await tick();
+  assert.equal(punishmentInput(reopened, 'wakeup').checked, true);
+  assert.equal(punishmentInput(reopened, 'wakeup-window').value, '30');
+  assert.equal(punishmentInput(reopened, 'wakeup-action').value, 'freeze');
 });
 
 test('form submission does not navigate away', async () => {

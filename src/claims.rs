@@ -18,6 +18,7 @@ const MAX_LEDGER_BYTES: usize = 1024 * 1024;
 pub(crate) enum Cadence {
     Once,
     Repeat { interval_minutes: u64 },
+    Wakeup,
 }
 
 impl Cadence {
@@ -25,13 +26,14 @@ impl Cadence {
         let minutes = match self {
             Self::Once => MIN_REPEAT_MINUTES,
             Self::Repeat { interval_minutes } => interval_minutes,
+            Self::Wakeup => 0,
         };
         minutes as i64 * 60_000
     }
 
     fn valid(self) -> bool {
         match self {
-            Self::Once => true,
+            Self::Once | Self::Wakeup => true,
             Self::Repeat { interval_minutes } => {
                 (MIN_REPEAT_MINUTES..=MAX_REPEAT_MINUTES).contains(&interval_minutes)
             }
@@ -131,6 +133,56 @@ impl Ledger {
     }
 }
 
+pub(crate) fn claim_wakeup_ok(directory: &Path, lock: &str, night: NaiveDate) -> io::Result<()> {
+    if !crate::lights::safe_id(lock) {
+        return Err(invalid());
+    }
+    let dir = File::open(directory)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    let path = directory.join(format!("wakeup-ok-v1_{night}_{lock}"));
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => {
+            file.sync_all()?;
+            dir.sync_all()
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn is_wakeup_ok(directory: &Path, lock: &str, night: NaiveDate) -> bool {
+    crate::lights::safe_id(lock)
+        && directory
+            .join(format!("wakeup-ok-v1_{night}_{lock}"))
+            .exists()
+}
+
+pub(crate) fn claim_wakeup_missed(
+    directory: &Path,
+    lock: &str,
+    night: NaiveDate,
+) -> io::Result<bool> {
+    if !crate::lights::safe_id(lock) {
+        return Err(invalid());
+    }
+    let dir = File::open(directory)?;
+    if !dir.metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    let path = directory.join(format!("wakeup-missed-v1_{night}_{lock}"));
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => {
+            file.sync_all()?;
+            dir.sync_all()?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn claim_violation(directory: &Path, lock: &str, night: NaiveDate) -> io::Result<bool> {
     if !crate::lights::safe_id(lock) {
         return Err(invalid());
@@ -178,14 +230,19 @@ pub(crate) fn claim(
         });
     }
     let now_ms = now.timestamp_millis();
-    let (mut once, mut minutes) = (false, 0u64);
+    let (mut once, mut wakeup, mut minutes) = (false, false, 0u64);
+    let (mut unconfirmed_bedtime, mut unconfirmed_wakeup) = (false, false);
     for attempt in ledger.attempts.iter().filter(|a| a.night == night) {
         if attempt.confirmed_at_ms.is_none() {
-            // Do not automatically continue this night after an uncertain or failed request.
-            return Ok(None);
+            match attempt.cadence {
+                Cadence::Once | Cadence::Repeat { .. } => unconfirmed_bedtime = true,
+                Cadence::Wakeup => unconfirmed_wakeup = true,
+            }
         }
-        if matches!(attempt.cadence, Cadence::Once) {
-            once = true;
+        match attempt.cadence {
+            Cadence::Once => once = true,
+            Cadence::Wakeup => wakeup = true,
+            Cadence::Repeat { .. } => {}
         }
         minutes = minutes.saturating_add(attempt.minutes);
     }
@@ -193,16 +250,31 @@ pub(crate) fn claim(
         if cost > MAX_MINUTES || !cadence.valid() {
             return Err(invalid());
         }
-        let spent = matches!(cadence, Cadence::Once) && once;
+        let unconfirmed = match cadence {
+            Cadence::Once | Cadence::Repeat { .. } => unconfirmed_bedtime,
+            Cadence::Wakeup => unconfirmed_wakeup,
+        };
+        let spent = match cadence {
+            Cadence::Once => once,
+            Cadence::Wakeup => wakeup,
+            Cadence::Repeat { .. } => false,
+        };
         let over_budget =
             max_night_minutes.is_some_and(|limit| cost > 0 && minutes.saturating_add(cost) > limit);
-        if spent || over_budget {
+        if unconfirmed || spent || over_budget {
             continue;
         }
-        if ledger.attempts.last().is_some_and(|last| {
-            now_ms.saturating_sub(last.confirmed_at_ms.unwrap_or(last.at_ms))
-                < last.cadence.spacing_ms().max(cadence.spacing_ms())
-        }) {
+        if !matches!(cadence, Cadence::Wakeup)
+            && ledger
+                .attempts
+                .iter()
+                .rev()
+                .find(|last| !matches!(last.cadence, Cadence::Wakeup))
+                .is_some_and(|last| {
+                    now_ms.saturating_sub(last.confirmed_at_ms.unwrap_or(last.at_ms))
+                        < last.cadence.spacing_ms().max(cadence.spacing_ms())
+                })
+        {
             continue;
         }
         let attempt = Attempt {

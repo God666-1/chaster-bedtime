@@ -12,6 +12,7 @@ type LocalNight = (
     chrono::DateTime<chrono_tz::Tz>,
     chrono::DateTime<chrono_tz::Tz>,
 );
+type UtcWindow = (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -217,6 +218,30 @@ impl Schedule {
             .into_iter()
             .rev()
             .find_map(|(day, start, end)| (start <= now && now < end).then_some(day)))
+    }
+
+    pub(crate) fn wakeup_window(
+        &self,
+        day: NaiveDate,
+        window_minutes: u64,
+    ) -> Result<Option<UtcWindow>, ()> {
+        use chrono::{TimeDelta, TimeZone};
+        if !self.complete() {
+            return Err(());
+        }
+        let tz: chrono_tz::Tz = self.timezone.parse().map_err(|_| ())?;
+        let (_, Some(wake)) = self.resolved(day) else {
+            return Ok(None);
+        };
+        let wake = chrono::NaiveTime::parse_from_str(wake, "%H:%M").map_err(|_| ())?;
+        let end_day = day.succ_opt().ok_or(())?;
+        let start = tz
+            .from_local_datetime(&end_day.and_time(wake))
+            .single()
+            .ok_or(())?
+            .with_timezone(&chrono::Utc);
+        let end = start + TimeDelta::minutes(window_minutes as i64);
+        Ok(Some((start, end)))
     }
 
     pub(crate) fn valid(&self) -> bool {
