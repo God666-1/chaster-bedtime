@@ -198,3 +198,95 @@ async fn verified_session_exposes_home_assistant_only_to_matching_participant() 
     }
     server.abort();
 }
+
+#[tokio::test]
+async fn verified_session_reports_recent_light_state_change_and_hides_expired_or_other_locks() {
+    let key = [7; 32];
+    let secret = "a".repeat(64);
+    let ciphertext = crate::crypto::encrypt(&key, "sess_1", &secret).unwrap();
+    let upstream = Router::new().route(
+        "/auth/{token}",
+        get(move || {
+            let ciphertext = ciphertext.clone();
+            async move {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "role": "wearer",
+                        "userId": "w1",
+                        "session": {
+                            "sessionId": "sess_1",
+                            "slug": "bedtime",
+                            "lock": {"_id": "lock_1", "user": {"_id": "w1"}, "keyholder": Value::Null},
+                            "config": {"homeAssistantSecretEncrypted": ciphertext}
+                        }
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url =
+        reqwest::Url::parse(&format!("http://{}/auth/", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let chaster = Chaster {
+        client: chaster_client().unwrap(),
+        sessions_url: url.clone(),
+        configurations_url: url.clone(),
+        extension_sessions_url: url,
+        developer_token: Some("developer".into()),
+        extension_slug: Some("bedtime".into()),
+        master_key: Some(key),
+        light_states: Default::default(),
+    };
+    let changed_at = Utc.with_ymd_and_hms(2026, 12, 10, 1, 15, 0).unwrap();
+    {
+        let mut states = chaster.light_states.lock().await;
+        states.record_test_observation(
+            "lock_other",
+            "sess_other",
+            "light.a",
+            crate::crypto::plain_fingerprint(&secret),
+            changed_at,
+        );
+        states.record_test_observation(
+            "lock_1",
+            "sess_1",
+            "light.a",
+            crate::crypto::plain_fingerprint(&secret),
+            changed_at,
+        );
+    }
+    let router = app(chaster.clone());
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/api/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"mainToken": "wearer"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let result: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(
+        result["homeAssistant"]["lastLightChangeAt"],
+        "2026-12-10T01:15:00+00:00"
+    );
+
+    chaster.light_states.lock().await.expire();
+    let response = router
+        .oneshot(
+            Request::post("/api/session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"mainToken": "wearer"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let result: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert!(result["homeAssistant"].get("lastLightChangeAt").is_none());
+    server.abort();
+}

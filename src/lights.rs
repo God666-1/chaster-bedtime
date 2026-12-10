@@ -54,6 +54,22 @@ impl LightStates {
     }
 
     #[cfg(test)]
+    pub(crate) fn record_test_observation(
+        &mut self,
+        lock: &str,
+        session: &str,
+        entity: &str,
+        credential: [u8; 32],
+        wall_since: DateTime<Utc>,
+    ) {
+        let now = Instant::now();
+        self.observations.insert(
+            (lock.into(), session.into(), entity.into()),
+            (Observed::On, now, now, wall_since, credential),
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn push_span(
         &mut self,
         lock: &str,
@@ -212,6 +228,26 @@ impl LightStates {
         } else {
             total >= required_delta
         }
+    }
+
+    pub(crate) fn last_light_change(
+        &self,
+        lock: &str,
+        session: &str,
+        credential: [u8; 32],
+        now_mono: Instant,
+    ) -> Option<DateTime<Utc>> {
+        self.observations
+            .iter()
+            .filter(|((l, s, _), (state, seen, _, _, encrypted))| {
+                l == lock
+                    && s == session
+                    && *encrypted == credential
+                    && matches!(state, Observed::On | Observed::Off)
+                    && now_mono.saturating_duration_since(*seen) < STATE_TTL
+            })
+            .map(|(_, (_, _, _, wall_since, _))| *wall_since)
+            .max()
     }
 
     fn earliest_wall_on(

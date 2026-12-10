@@ -259,6 +259,8 @@ struct HomeAssistantView {
     lock_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_light_change_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -277,7 +279,7 @@ struct SessionView {
 impl SessionUpstream {
     #[cfg(test)]
     fn into_view(self, now: chrono::DateTime<chrono::Utc>) -> SessionView {
-        self.into_view_for_session(now, None, None)
+        self.into_view_for_session(now, None, None, None)
     }
 
     fn into_view_for_session(
@@ -285,6 +287,7 @@ impl SessionUpstream {
         now: chrono::DateTime<chrono::Utc>,
         master_key: Option<&[u8; 32]>,
         expected_slug: Option<&str>,
+        light_states: Option<&lights::LightStates>,
     ) -> SessionView {
         let user_id = self.user_id.as_deref().filter(|s| lights::safe_id(s));
         let session = self.session;
@@ -313,9 +316,20 @@ impl SessionUpstream {
                 .and_then(|v| v.as_str())
                 .and_then(|ciphertext| crypto::decrypt(key, session_id, ciphertext))
                 .filter(|s| configuration::valid_secret(s));
+            let last_light_change_at = secret.as_deref().and_then(|secret| {
+                light_states?
+                    .last_light_change(
+                        lock_id,
+                        session_id,
+                        crypto::plain_fingerprint(secret),
+                        std::time::Instant::now(),
+                    )
+                    .map(|at| at.to_rfc3339())
+            });
             Some(HomeAssistantView {
                 lock_id: lock_id.to_owned(),
                 secret,
+                last_light_change_at,
             })
         });
         let schedule = session
@@ -474,17 +488,19 @@ async fn session(
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     match upstream.status() {
-        StatusCode::OK => upstream
-            .json::<SessionUpstream>()
-            .await
-            .map(|upstream| {
-                Json(upstream.into_view_for_session(
-                    chrono::Utc::now(),
-                    chaster.master_key.as_ref(),
-                    chaster.extension_slug.as_deref(),
-                ))
-            })
-            .map_err(|_| StatusCode::BAD_GATEWAY),
+        StatusCode::OK => {
+            let upstream = upstream
+                .json::<SessionUpstream>()
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            let states = chaster.light_states.lock().await;
+            Ok(Json(upstream.into_view_for_session(
+                chrono::Utc::now(),
+                chaster.master_key.as_ref(),
+                chaster.extension_slug.as_deref(),
+                Some(&states),
+            )))
+        }
         StatusCode::BAD_REQUEST
         | StatusCode::UNAUTHORIZED
         | StatusCode::FORBIDDEN

@@ -70,13 +70,16 @@ test('unverified and unconfigured sessions do not render the overview', async ()
   assert.equal(unauthorized('#schedule-overview'), undefined);
   assert.equal(unconfigured('#schedule-overview'), undefined);
   assert.equal(unconfigured('#home-assistant-setup').hidden, true);
+  assert.equal(unconfigured('#ha-light-activity').hidden, true);
 });
 
 for (const role of ['wearer', 'keyholder']) {
   test(`${role} sees Home Assistant setup and pre-filled blueprint import link`, async () => {
     const lockId = 'lock_123';
     const secret = 'a'.repeat(64);
-    const get = await render({ role, homeAssistant: { lockId, secret } });
+    const get = await render({ role, homeAssistant: { lockId, secret, lastLightChangeAt: '2026-12-10T01:15:00+00:00' } });
+    assert.equal(get('#ha-light-activity').hidden, false);
+    assert.match(get('#ha-light-activity').textContent, /Detected light state change in the last 24 hours: Yes/);
     assert.equal(get('#home-assistant-setup').hidden, false);
     assert.match(get('#ha-rest-command').textContent, /https:\/\/bedtime\.example\.com\/api\/lights/);
     assert.match(get('#ha-rest-command').textContent, /rest_command:/);
@@ -98,6 +101,8 @@ for (const role of ['wearer', 'keyholder']) {
 
 test('overview asks user to generate a secret first when none is configured yet', async () => {
   const get = await render({ role: 'wearer', homeAssistant: { lockId: 'lock_123' } });
+  assert.equal(get('#ha-light-activity').hidden, false);
+  assert.match(get('#ha-light-activity').textContent, /Detected light state change in the last 24 hours: None yet/);
   assert.equal(get('#home-assistant-setup').hidden, false);
   assert.equal(get('#ha-blueprint-ready').hidden, true);
   assert.equal(get('#ha-secret-missing').hidden, false);

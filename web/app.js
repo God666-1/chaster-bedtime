@@ -51,11 +51,27 @@ function showSchedule(schedule, today) {
 }
 
 function showHomeAssistant(homeAssistant) {
+  const activity = document.querySelector('#ha-light-activity');
   const section = document.querySelector('#home-assistant-setup');
   if (!homeAssistant?.lockId) {
+    activity.hidden = true;
     section.hidden = true;
     return;
   }
+  if (homeAssistant.lastLightChangeAt) {
+    let formatted = homeAssistant.lastLightChangeAt;
+    try {
+      formatted = new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'medium', timeStyle: 'short',
+      }).format(new Date(homeAssistant.lastLightChangeAt));
+    } catch {
+      // Keep ISO timestamp fallback if Intl date formatting is unavailable.
+    }
+    activity.textContent = `Detected light state change in the last 24 hours: Yes (last at ${formatted}).`;
+  } else {
+    activity.textContent = 'Detected light state change in the last 24 hours: None yet (in-memory only).';
+  }
+  activity.hidden = false;
   const origin = window.location.origin;
   const lightsUrl = new URL('/api/lights', origin).toString();
   document.querySelector('#ha-rest-command').textContent =
