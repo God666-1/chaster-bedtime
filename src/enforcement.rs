@@ -12,13 +12,20 @@ use serde_json::{Value, json};
 
 use crate::{
     Chaster,
-    claims::{self, Cadence, MAX_MINUTES, MAX_REPEAT_MINUTES, MIN_REPEAT_MINUTES},
+    claims::{
+        self, Cadence, DEFAULT_MAX_TIME_PUNISHMENTS, MAX_MINUTES, MAX_REPEAT_MINUTES,
+        MAX_TIME_PUNISHMENTS, MIN_REPEAT_MINUTES,
+    },
     configuration::Schedule,
     lights::{session_url, valid_entity_id},
     punishments::{Timing, TimingState},
 };
 
 const TICK: Duration = Duration::from_secs(15);
+
+fn default_max_time_punishments() -> u64 {
+    DEFAULT_MAX_TIME_PUNISHMENTS
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -27,8 +34,12 @@ pub(crate) struct Policy {
     #[serde(default)]
     entities: Vec<String>,
     grace_minutes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Disregard legacy minute-based cap from older locks and drop it on re-save.
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)]
     max_added_minutes_per_night: Option<u64>,
+    #[serde(default = "default_max_time_punishments")]
+    max_time_punishments: u64,
     once: Option<Action>,
     repeat: Option<Repeat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,9 +175,7 @@ impl SingleAction {
 impl Policy {
     pub(crate) fn valid(&self) -> bool {
         self.grace_minutes <= 1440
-            && self
-                .max_added_minutes_per_night
-                .is_none_or(|minutes| minutes <= MAX_MINUTES)
+            && self.max_time_punishments <= MAX_TIME_PUNISHMENTS
             && self.entities.len() <= 16
             && self
                 .entities
@@ -419,15 +428,15 @@ impl Evaluator {
             }
             let claim_dir = directory.to_owned();
             let claim_lock = lock.to_owned();
-            let max_night_minutes = policy.max_added_minutes_per_night;
+            let max_time_punishments = policy.max_time_punishments;
             match tokio::task::spawn_blocking(move || {
                 claims::claim(
                     &claim_dir,
                     &claim_lock,
                     night,
                     &candidates,
-                    max_night_minutes,
-                    Utc::now(),
+                    max_time_punishments,
+                    now_utc,
                 )
             })
             .await
@@ -788,7 +797,7 @@ impl Evaluator {
             }
             let dir_claim = directory.to_owned();
             let lock_claim = lock.to_owned();
-            let max_night_minutes = policy.max_added_minutes_per_night;
+            let max_time_punishments = policy.max_time_punishments;
             let cost = wakeup.action.minutes();
             let attempt = match tokio::task::spawn_blocking(move || {
                 claims::claim(
@@ -796,7 +805,7 @@ impl Evaluator {
                     &lock_claim,
                     day,
                     &[(Cadence::Wakeup, cost)],
-                    max_night_minutes,
+                    max_time_punishments,
                     now_utc,
                 )
             })
@@ -804,9 +813,9 @@ impl Evaluator {
             {
                 Ok(Ok(Some(attempt))) => attempt,
                 Ok(Ok(None)) => {
-                    if crate::logging::debug_enabled() {
-                        eprintln!("wakeup: action skipped by claim budget or already claimed");
-                    }
+                    eprintln!(
+                        "wakeup: action skipped (nightly maxTimePunishments={max_time_punishments} reached or already claimed)"
+                    );
                     continue;
                 }
                 _ => {

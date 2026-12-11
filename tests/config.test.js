@@ -32,7 +32,7 @@ function setup({ schedule = null, secret = null, canManageSecret = false, canMan
     'status', 'schedule', 'weekdays', 'overrides', 'add', 'timezone',
     'secret-section', 'secret-unavailable', 'secret', 'generate-secret',
     'punishments', 'punishment-enabled', 'punishment-settings',
-    'punishment-grace', 'punishment-max-night-minutes', 'punishment-interval', 'punishment-wakeup-window',
+    'punishment-grace', 'punishment-max-time-punishments', 'punishment-interval', 'punishment-wakeup-window',
     ...['once', 'repeat', 'wakeup'].flatMap(cadence => ['', '-settings'].map(suffix => `punishment-${cadence}${suffix}`)),
   ]) {
     const tag = html.match(new RegExp(`<([\\w-]+)\\b[^>]*\\bid="${id}"[^>]*>`));
@@ -168,7 +168,7 @@ test('a previously enabled legacy policy is ignored and does not become live on 
   await env.send();
   const body = JSON.parse(env.calls[1].options.body);
   assert.equal('punishmentDryRun' in body, false);
-  assert.deepEqual(body.punishmentPolicy, { enabled: false, entities: [], graceMinutes: 5, once: null, repeat: null });
+  assert.deepEqual(body.punishmentPolicy, { enabled: false, entities: [], graceMinutes: 5, maxTimePunishments: 5, once: null, repeat: null });
   assert.equal(events(env).at(-1), 'save_success');
 });
 
@@ -204,7 +204,7 @@ test('explicitly enabling real actions requires at least one cadence and removes
   assert.equal(punishmentInput(env, 'interval').disabled, true);
   await env.send();
   assert.deepEqual(JSON.parse(env.calls[1].options.body).punishmentPolicy, {
-    enabled: true, entities: [], graceMinutes: 5,
+    enabled: true, entities: [], graceMinutes: 5, maxTimePunishments: 5,
     once: { type: 'freeze' }, repeat: null,
   });
   assert.equal(events(env).at(-1), 'save_success');
@@ -215,13 +215,13 @@ test('each punishment action round-trips independently for both cadences', async
   for (const [index, once] of actions.entries()) {
     const repeat = actions[(index + 1) % actions.length];
     const punishmentPolicy = {
-      enabled: true, entities: [], graceMinutes: 0, maxAddedMinutesPerNight: 180,
+      enabled: true, entities: [], graceMinutes: 0, maxTimePunishments: 7,
       once, repeat: { intervalMinutes: 5, action: repeat },
     };
     const env = setup({ canManagePunishments: true, punishmentPolicy });
     await tick();
     assert.equal(punishmentInput(env, 'enabled').checked, true);
-    assert.equal(punishmentInput(env, 'max-night-minutes').value, '180');
+    assert.equal(punishmentInput(env, 'max-time-punishments').value, '7');
     assert.equal(punishmentInput(env, 'interval').value, '5');
     assert.equal(punishmentInput(env, 'interval').disabled, false);
     for (const [cadence, action] of [['once', once], ['repeat', repeat]]) {
@@ -250,7 +250,7 @@ test('turning actions off saves the disabled policy without saving unvalidated e
   assert.equal(punishmentInput(env, 'interval').disabled, true);
   await env.send();
   const saved = JSON.parse(env.calls[1].options.body).punishmentPolicy;
-  assert.deepEqual(saved, { ...punishmentPolicy, enabled: false });
+  assert.deepEqual(saved, { ...punishmentPolicy, enabled: false, maxTimePunishments: 5 });
   const reopened = setup({ canManagePunishments: true, punishmentPolicy: saved });
   await tick();
   assert.equal(punishmentInput(reopened, 'enabled').checked, false);
@@ -638,7 +638,7 @@ test('action combinations round-trip in order, prevent duplicates, and enforce s
     { type: 'freeze' },
     { type: 'customLogs', logs: [log('third'), log('fourth'), log('fifth')] },
   ] };
-  const policy = { enabled: true, entities: [], graceMinutes: 5,
+  const policy = { enabled: true, entities: [], graceMinutes: 5, maxTimePunishments: 5,
     once: sequence, repeat: { intervalMinutes: 15, action: { type: 'sequence', actions: [{ type: 'hideTimer' }] } } };
   const env = setup({ canManagePunishments: true, punishmentPolicy: policy });
   await tick();
@@ -711,9 +711,19 @@ test('wake-up check enforces window greater than grace and round-trips independe
   assert.equal(env.calls.length, 2);
   const saved = JSON.parse(env.calls[1].options.body).punishmentPolicy;
   assert.deepEqual(saved, {
-    enabled: true, entities: [], graceMinutes: 10, once: null, repeat: null,
+    enabled: true, entities: [], graceMinutes: 10, maxTimePunishments: 5, once: null, repeat: null,
     wakeup: { windowMinutes: 30, action: { type: 'freeze' } },
   });
+
+  const legacyEnv = setup({ canManagePunishments: true, punishmentPolicy: {
+    enabled: true, entities: [], graceMinutes: 5, maxAddedMinutesPerNight: 60, once: { type: 'freeze' }, repeat: null,
+  } });
+  await tick();
+  assert.equal(punishmentInput(legacyEnv, 'max-time-punishments').value, '5');
+  await legacyEnv.send();
+  const migrated = JSON.parse(legacyEnv.calls[1].options.body).punishmentPolicy;
+  assert.equal(migrated.maxTimePunishments, 5);
+  assert.equal('maxAddedMinutesPerNight' in migrated, false);
 
   const reopened = setup({ canManagePunishments: true, punishmentPolicy: saved });
   await tick();

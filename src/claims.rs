@@ -9,6 +9,8 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_MINUTES: u64 = 525_600;
+pub(crate) const DEFAULT_MAX_TIME_PUNISHMENTS: u64 = 5;
+pub(crate) const MAX_TIME_PUNISHMENTS: u64 = 1000;
 pub(crate) const MIN_REPEAT_MINUTES: u64 = 5;
 pub(crate) const MAX_REPEAT_MINUTES: u64 = 1440;
 const RETENTION_DAYS: i32 = 14;
@@ -210,10 +212,10 @@ pub(crate) fn claim(
     lock: &str,
     night: NaiveDate,
     candidates: &[(Cadence, u64)],
-    max_night_minutes: Option<u64>,
+    max_time_punishments: u64,
     now: DateTime<Utc>,
 ) -> io::Result<Option<Attempt>> {
-    if max_night_minutes.is_some_and(|limit| limit > MAX_MINUTES) {
+    if max_time_punishments > MAX_TIME_PUNISHMENTS {
         return Err(invalid());
     }
     let mut ledger = Ledger::open(directory, lock)?;
@@ -230,7 +232,7 @@ pub(crate) fn claim(
         });
     }
     let now_ms = now.timestamp_millis();
-    let (mut once, mut wakeup, mut minutes) = (false, false, 0u64);
+    let (mut once, mut wakeup, mut time_punishments) = (false, false, 0u64);
     let (mut unconfirmed_bedtime, mut unconfirmed_wakeup) = (false, false);
     for attempt in ledger.attempts.iter().filter(|a| a.night == night) {
         if attempt.confirmed_at_ms.is_none() {
@@ -244,7 +246,9 @@ pub(crate) fn claim(
             Cadence::Wakeup => wakeup = true,
             Cadence::Repeat { .. } => {}
         }
-        minutes = minutes.saturating_add(attempt.minutes);
+        if attempt.minutes > 0 {
+            time_punishments = time_punishments.saturating_add(1);
+        }
     }
     for &(cadence, cost) in candidates {
         if cost > MAX_MINUTES || !cadence.valid() {
@@ -259,8 +263,7 @@ pub(crate) fn claim(
             Cadence::Wakeup => wakeup,
             Cadence::Repeat { .. } => false,
         };
-        let over_budget =
-            max_night_minutes.is_some_and(|limit| cost > 0 && minutes.saturating_add(cost) > limit);
+        let over_budget = cost > 0 && time_punishments >= max_time_punishments;
         if unconfirmed || spent || over_budget {
             continue;
         }

@@ -329,7 +329,7 @@ function loadPunishments(allowed, policy) {
   punishmentField('enabled').checked = policy?.enabled === true;
   if (policy) {
     punishmentField('grace').value = policy.graceMinutes;
-    punishmentField('max-night-minutes').value = policy.maxAddedMinutesPerNight ?? '';
+    punishmentField('max-time-punishments').value = policy.maxTimePunishments ?? Number(punishmentField('max-time-punishments').defaultValue);
     const loadAction = (cadence, action) => {
       punishmentField(cadence).checked = !!action;
       if (action) actionEditors[cadence].load(action);
@@ -344,23 +344,22 @@ function loadPunishments(allowed, policy) {
 }
 function readPunishments() {
   if (punishmentSection.hidden) return undefined;
+  const defaultMaxTimePunishments = Number(punishmentField('max-time-punishments').defaultValue);
   if (!punishmentField('enabled').checked) {
     // Allow turning actions off even if the visible settings were edited to invalid values.
-    const { graceMinutes = Number(punishmentField('grace').defaultValue), maxAddedMinutesPerNight = null, once = null, repeat = null, wakeup = null } = savedPunishmentPolicy ?? {};
+    const { graceMinutes = Number(punishmentField('grace').defaultValue), maxTimePunishments = defaultMaxTimePunishments, once = null, repeat = null, wakeup = null } = savedPunishmentPolicy ?? {};
     return {
-      enabled: false, entities: [], graceMinutes,
-      ...(maxAddedMinutesPerNight !== null ? { maxAddedMinutesPerNight } : {}),
+      enabled: false, entities: [], graceMinutes, maxTimePunishments,
       once, repeat,
       ...(wakeup !== null ? { wakeup } : {}),
     };
   }
   const readAction = cadence => actionEditors[cadence].read();
-  const maxNightRaw = punishmentField('max-night-minutes').value.trim();
   return {
     enabled: true,
     entities: [],
     graceMinutes: Number(punishmentField('grace').value),
-    ...(maxNightRaw !== '' ? { maxAddedMinutesPerNight: Number(maxNightRaw) } : {}),
+    maxTimePunishments: Number(punishmentField('max-time-punishments').value),
     once: punishmentField('once').checked ? readAction('once') : null,
     repeat: punishmentField('repeat').checked ? { intervalMinutes: Number(punishmentField('interval').value), action: readAction('repeat') } : null,
     ...(punishmentField('wakeup').checked ? { wakeup: { windowMinutes: Number(punishmentField('wakeup-window').value), action: readAction('wakeup') } } : {}),

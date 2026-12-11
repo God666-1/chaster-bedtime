@@ -984,7 +984,7 @@ mod home_assistant {
         let (chaster, mock, server) = setup_chaster().await;
         let app = app(chaster.clone());
         let directory = ClaimDir::new();
-        let policy = json!({"enabled":true,"entities":["light.a"],"graceMinutes":0,"once":action,"repeat":null});
+        let policy = json!({"enabled":true,"entities":["light.a"],"graceMinutes":0,"maxTimePunishments":5,"once":action,"repeat":null});
         let response = post_json(&app, "/api/configuration/save", json!({"configurationToken":"token","schedule":schedule(true),"punishmentPolicy":policy})).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!(
@@ -1337,7 +1337,7 @@ mod home_assistant {
             .unwrap()
         };
         let repeat = |interval_minutes| Cadence::Repeat { interval_minutes };
-        let first = reserve("one", night, 0, repeat(60), 45, Some(90)).unwrap();
+        let first = reserve("one", night, 0, repeat(60), 45, 2).unwrap();
         confirm(&directory.0, "one", first, at(1)).unwrap();
         // Every call reopens the ledger. Policy edits cannot shorten the old spacing,
         // including changing the active bedtime date or changing the cadence to once.
@@ -1347,28 +1347,28 @@ mod home_assistant {
             (night, repeat(90), 90),
             (night, repeat(5), -1),
         ] {
-            assert!(reserve("one", date, minutes, cadence, 45, Some(90)).is_none());
+            assert!(reserve("one", date, minutes, cadence, 45, 2).is_none());
         }
-        let second = reserve("one", night, 61, repeat(5), 45, Some(90)).unwrap();
+        let second = reserve("one", night, 61, repeat(5), 2880, 2).unwrap();
         confirm(&directory.0, "one", second, at(61)).unwrap();
-        // Night cap (90) reached: time-adding actions stop, zero-minute actions still run,
-        // and repeat count is unbounded.
-        assert!(reserve("one", night, 66, Cadence::Once, 1, Some(90)).is_none());
-        assert!(reserve("one", night, 66, repeat(5), 1, Some(90)).is_none());
+        // Instance cap (2) reached: time-adding actions stop regardless of minutes,
+        // zero-minute actions still run, and repeat count is unbounded.
+        assert!(reserve("one", night, 66, Cadence::Once, 1, 2).is_none());
+        assert!(reserve("one", night, 66, repeat(5), 1, 2).is_none());
         for i in 0..4 {
             let t = 66 + i * 5;
-            let extra = reserve("one", night, t, repeat(5), 0, Some(90)).unwrap();
+            let extra = reserve("one", night, t, repeat(5), 0, 2).unwrap();
             confirm(&directory.0, "one", extra, at(t)).unwrap();
         }
-        let once = reserve("one", night, 86, Cadence::Once, 0, Some(90)).unwrap();
+        let once = reserve("one", night, 86, Cadence::Once, 0, 2).unwrap();
         confirm(&directory.0, "one", once, at(86)).unwrap();
-        assert!(reserve("one", night, 91, Cadence::Once, 0, Some(90)).is_none());
-        // Unlimited nightly cap (None) allows exceeding 90 across nights or on a single night.
-        assert!(reserve("one", next, 91, Cadence::Once, 120, None).is_some());
-        assert!(reserve("two", night, 0, repeat(5), 60, None).is_some());
+        assert!(reserve("one", night, 91, Cadence::Once, 0, 2).is_none());
+        // Next night resets the instance budget; higher caps allow more time punishments.
+        assert!(reserve("one", next, 91, Cadence::Once, 2880, 5).is_some());
+        assert!(reserve("two", night, 0, repeat(5), 60, 5).is_some());
         // A failed or interrupted attempt (no confirmation) also blocks the other cadence.
-        assert!(reserve("two", night, 60, repeat(5), 60, None).is_none());
-        assert!(reserve("two", night, 60, Cadence::Once, 0, None).is_none());
+        assert!(reserve("two", night, 60, repeat(5), 60, 5).is_none());
+        assert!(reserve("two", night, 60, Cadence::Once, 0, 5).is_none());
     }
 
     #[test]
@@ -1383,7 +1383,7 @@ mod home_assistant {
                 "one",
                 now.date_naive(),
                 &[(Cadence::Once, 5)],
-                None,
+                5,
                 now
             )
             .is_err()
@@ -1706,13 +1706,18 @@ mod home_assistant {
     #[test]
     fn wakeup_policy_validation_and_legacy_defaults() {
         use crate::enforcement::Policy;
-        // Existing live locks lack `wakeup` and continue to parse with wake-up checking off.
+        // Existing live locks lack `wakeup` and `maxTimePunishments`, or have legacy `maxAddedMinutesPerNight`,
+        // and default cleanly to 5 time punishments with wake-up checking off.
         let legacy: Policy = serde_json::from_value(json!({
             "enabled": true, "entities": [], "graceMinutes": 5,
+            "maxAddedMinutesPerNight": 60,
             "once": {"type": "freeze"}, "repeat": null
         }))
         .unwrap();
         assert!(legacy.valid());
+        let reserialized = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(reserialized["maxTimePunishments"], 5);
+        assert!(reserialized.get("maxAddedMinutesPerNight").is_none());
 
         // Wake-up-only policy is valid when window_minutes > grace_minutes.
         let wakeup_only: Policy = serde_json::from_value(json!({
@@ -1812,7 +1817,6 @@ mod home_assistant {
         use chrono::{TimeDelta, TimeZone, Utc};
         use std::time::Instant;
         let (chaster, mock, server) = setup_chaster().await;
-        let app = app(chaster.clone());
         let directory = ClaimDir::new();
         let fixed_schedule = json!({
             "timezone": "UTC",
@@ -1820,6 +1824,8 @@ mod home_assistant {
             "wakeups": vec!["07:00"; 7],
             "overrides": []
         });
+        // Even with a legacy minute cap (< 2880) in stored config, the new default 5-instance cap
+        // disregards it and executes +2 days (2880 minutes).
         let policy = json!({
             "enabled": true,
             "entities": [],
@@ -1827,18 +1833,12 @@ mod home_assistant {
             "maxAddedMinutesPerNight": 20,
             "once": null,
             "repeat": null,
-            "wakeup": {"windowMinutes": 30, "action": {"type": "addTime", "minutes": 15}}
+            "wakeup": {"windowMinutes": 30, "action": {"type": "addTime", "minutes": 2880}}
         });
-        assert_eq!(
-            post_json(
-                &app,
-                "/api/configuration/save",
-                json!({"configurationToken":"token","schedule":fixed_schedule,"punishmentPolicy":policy})
-            )
-            .await
-            .status(),
-            StatusCode::NO_CONTENT
-        );
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["bedtime"] = fixed_schedule;
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["punishmentPolicy"] = policy;
+        mock.0.lock().unwrap().configs.get_mut("one").unwrap()["punishmentPolicySession"] =
+            json!("one");
 
         let wake = Utc.with_ymd_and_hms(2026, 12, 11, 7, 0, 0).unwrap();
         let window_end = wake + TimeDelta::minutes(30);
@@ -1883,7 +1883,7 @@ mod home_assistant {
             mock.0.lock().unwrap().actions,
             vec![(
                 "one".into(),
-                json!({"action":{"name":"add_time","params":900}})
+                json!({"action":{"name":"add_time","params":2880 * 60}})
             )]
         );
 
